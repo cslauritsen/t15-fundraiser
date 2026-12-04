@@ -1153,7 +1153,8 @@ async fn fake_trooptrack() -> String {
                     return (StatusCode::NOT_FOUND, Json(json!({})));
                 }
                 (StatusCode::OK, Json(json!({
-                    "event": {"event_id": 101, "title": "Fall Campout", "event_type": "Campout", "dues": "40.0"},
+                    "event": {"event_id": 101, "title": "Fall Campout", "event_type": "Campout", "dues": "40.0",
+                              "camping_nights": 2, "hiking_miles": 0, "is_registration_closed?": true},
                     "invitees": [
                         {"user_id": 7, "name": "Alex Smith", "rsvp_status": "yes", "attended": "yes"},
                         {"user_id": 8, "name": "Pat Smith", "rsvp_status": "yes", "attended": "yes"},
