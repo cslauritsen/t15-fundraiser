@@ -133,6 +133,14 @@ CREATE TABLE match_rejections (
 
 /// Bring the schema up to date. Each step is additive and runs in its own transaction, so a
 /// fresh database gets every version in turn, and an existing one just gains the new tables.
+/// Version 5: a treasurer-set "active" flag on TroopTrack members, for sorting and filtering
+/// (people join and fade away). TroopTrack has no such field and a re-sync never changes it.
+const SCHEMA_V5: &str = "
+ALTER TABLE tt_users ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1));
+ALTER TABLE tt_users ADD COLUMN active_set_by TEXT;
+ALTER TABLE tt_users ADD COLUMN active_set_at TEXT;
+";
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -146,6 +154,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 4 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V4} PRAGMA user_version = 4; COMMIT;"))?;
+    }
+    if version < 5 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V5} PRAGMA user_version = 5; COMMIT;"))?;
     }
     Ok(())
 }
@@ -746,6 +757,60 @@ pub fn tt_users_of_unknown_kind(conn: &Connection) -> rusqlite::Result<Vec<TtUse
     .collect()
 }
 
+/// A TroopTrack member with the local active flag and campout attendance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberRow {
+    pub user: TtUser,
+    pub active: bool,
+    /// Who last changed `active`, and when; None if never changed.
+    pub active_set: Option<(String, String)>,
+    /// Synced events the member attended.
+    pub attended: i64,
+    /// `activity_at` of the latest synced event attended.
+    pub last_attended: Option<String>,
+}
+
+/// Every TroopTrack member, by name.
+pub fn list_members(conn: &Connection) -> rusqlite::Result<Vec<MemberRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.tt_user_id, u.first_name, u.last_name, u.member_kind, u.active, u.active_set_by, u.active_set_at,
+                COUNT(e.tt_event_id), MAX(e.activity_at)
+         FROM tt_users u
+         LEFT JOIN tt_attendance a ON a.tt_user_id = u.tt_user_id AND a.attended = 1
+         LEFT JOIN tt_events e ON e.tt_event_id = a.tt_event_id
+         GROUP BY u.tt_user_id
+         ORDER BY u.last_name COLLATE NOCASE, u.first_name COLLATE NOCASE, u.tt_user_id",
+    )?;
+    stmt.query_map([], |r| {
+        let active_set = match (r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?) {
+            (Some(by), Some(at)) => Some((by, at)),
+            _ => None,
+        };
+        Ok(MemberRow {
+            user: row_to_user(r, 0)?,
+            active: r.get(4)?,
+            active_set,
+            attended: r.get(7)?,
+            last_attended: r.get(8)?,
+        })
+    })?
+    .collect()
+}
+
+/// Set a member's active flag. False if there's no such member.
+pub fn set_member_active(conn: &Connection, tt_user_id: i64, active: bool, by: &str, now: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE tt_users SET active = ?2, active_set_by = ?3, active_set_at = ?4 WHERE tt_user_id = ?1",
+        params![tt_user_id, active, by, now],
+    )? == 1)
+}
+
+/// Ids of members marked inactive.
+pub fn inactive_member_ids(conn: &Connection) -> rusqlite::Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare("SELECT tt_user_id FROM tt_users WHERE active = 0")?;
+    stmt.query_map([], |r| r.get(0))?.collect()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Matching fee rows to TroopTrack members
 // ---------------------------------------------------------------------------------------------
@@ -952,7 +1017,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
         assert_eq!(annual_fee_years(&conn).unwrap(), Vec::<String>::new());
         // Idempotent.
         migrate(&conn).unwrap();
@@ -973,7 +1038,7 @@ mod tests {
         migrate(&conn).unwrap();
 
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
         let o = get_order(&conn, "o1").unwrap().unwrap();
         assert_eq!((o.status, o.total_cents, o.lines.len()), (OrderStatus::Paid, 3500, 1));
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
@@ -1136,5 +1201,56 @@ mod tests {
         assert!(!link_manual(&conn, katie, 99, "t@x", "now").unwrap());
         unlink(&conn, katie).unwrap();
         assert_eq!(unlinked_fees(&conn, "2026-2027").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn members_keep_their_active_flag_across_syncs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let user = |id: i64, first: &str, kind| TtUser { tt_user_id: id, first_name: first.into(), last_name: "Smith".into(), kind };
+        let run = TtSyncRun {
+            synced_by: "t@x".into(),
+            synced_at: "2026-10-01T00:00:00Z".into(),
+            start_on: "2026-08-01".into(),
+            end_on: "2027-07-31".into(),
+            event_types: "Campout".into(),
+            users: 2,
+            events: 2,
+            attendees: 2,
+        };
+        let event = |id: i64, at: &str| TtEvent {
+            tt_event_id: id,
+            title: format!("Campout {id}"),
+            event_type: "Campout".into(),
+            activity_at: Some(at.into()),
+            end_at: None,
+            youth_fee: None,
+        };
+        let att = |e: i64, u: i64, attended: bool| TtAttendance {
+            tt_event_id: e,
+            tt_user_id: u,
+            name: String::new(),
+            rsvp_status: None,
+            attended,
+        };
+        let snap = TtSnapshot {
+            users: vec![user(1, "Amy", MemberKind::Youth), user(2, "Ben", MemberKind::Youth)],
+            events: vec![event(10, "2026-09-12T18:00:00Z"), event(11, "2026-10-10T18:00:00Z")],
+            attendance: vec![att(10, 1, true), att(11, 1, true), att(11, 2, false)],
+        };
+        store_tt_snapshot(&mut conn, &snap, &run).unwrap();
+
+        let m = list_members(&conn).unwrap();
+        assert_eq!(m.iter().map(|r| (r.user.first_name.as_str(), r.active, r.attended)).collect::<Vec<_>>(), [("Amy", true, 2), ("Ben", true, 0)]);
+        assert_eq!(m[0].last_attended.as_deref(), Some("2026-10-10T18:00:00Z"));
+        assert_eq!(m[1].last_attended, None);
+
+        assert!(set_member_active(&conn, 2, false, "t@x", "now").unwrap());
+        assert!(!set_member_active(&conn, 99, false, "t@x", "now").unwrap());
+        store_tt_snapshot(&mut conn, &snap, &run).unwrap(); // re-sync keeps the flag
+        let m = list_members(&conn).unwrap();
+        assert!(!m[1].active);
+        assert_eq!(m[1].active_set, Some(("t@x".into(), "now".into())));
+        assert_eq!(inactive_member_ids(&conn).unwrap(), std::collections::HashSet::from([2]));
     }
 }

@@ -97,6 +97,61 @@ fn utc(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
 }
 
+// ---- Members: active flag --------------------------------------------------------------------
+
+async fn members_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/members")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(form.to_string())).unwrap()).await.unwrap();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    (resp.status(), loc)
+}
+
+#[tokio::test]
+async fn members_page_filters_and_toggles_the_active_flag() {
+    let h = matching_harness().await;
+    let (s, headers, _) = admin_get(&h, "/admin/members", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+
+    // Youth by default; adults aren't listed.
+    let (_, headers, html) = admin_get(&h, "/admin/members", true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("3 members: 3 active, 0 inactive. Showing 3."), "{html}");
+    assert!(html.contains("<td>Robert Smith</td><td>youth</td>") && !html.contains("Pat Smith"), "{html}");
+
+    let (s, loc) = members_post(&h, "tt_user_id=9&active=0&kind=youth&status=active&sort=last", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/members?kind=youth&status=active&sort=last#m9"));
+    let (_, _, html) = admin_get(&h, "/admin/members?kind=youth&status=active", true).await;
+    assert!(html.contains("3 members: 2 active, 1 inactive. Showing 2."), "{html}");
+    assert!(!html.contains("Katie Brown"), "{html}");
+    let (_, _, html) = admin_get(&h, "/admin/members?status=inactive", true).await;
+    assert!(html.contains("<td>Katie Brown</td><td>youth</td>"), "{html}");
+    assert!(html.contains(&format!("title=\"set by {ADMIN}")), "{html}");
+    assert!(html.contains("Mark active"), "{html}");
+
+    // Inactive members are labelled in the matching page's member list.
+    let (_, _, html) = admin_get(&h, "/admin/scout-matching", true).await;
+    assert!(html.contains("Brown, Katie (inactive)</option>"), "{html}");
+
+    let (_, _, html) = admin_get(&h, "/admin/members?kind=adult", true).await;
+    assert!(html.contains("<td>Pat Smith</td><td>adult</td>"), "{html}");
+
+    // Unknown filter values fall back to the defaults; bad input and foreign origins are refused.
+    let (_, _, html) = admin_get(&h, "/admin/members?kind=%3Cscript%3E&sort=x", true).await;
+    assert!(html.contains("Showing 3.") && !html.contains("<script>"), "{html}");
+    assert_eq!(members_post(&h, "tt_user_id=9&active=yes", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(members_post(&h, "tt_user_id=999&active=1", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(members_post(&h, "tt_user_id=9&active=1", Some("https://evil.example")).await.0, StatusCode::FORBIDDEN);
+    let (_, _, html) = admin_get(&h, "/admin/members?status=inactive", true).await;
+    assert!(html.contains("Showing 1."), "{html}");
+}
+
 fn harness() -> Harness {
     harness_with(CATALOG)
 }

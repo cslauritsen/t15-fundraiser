@@ -14,6 +14,9 @@
 //!   GET /admin/trooptrack      -> TroopTrack sync form, last sync, and the synced campouts.
 //!   POST /admin/trooptrack     -> sign in to TroopTrack with the submitted credentials, fetch
 //!                                 members, campouts and attendance, and store them.
+//!   GET /admin/members         -> TroopTrack members with campout attendance and the local
+//!                                 active flag; filter by youth/adult and active, sort.
+//!   POST /admin/members        -> mark a member active or inactive.
 //!   GET /admin/scout-matching  -> link each annual fee row (`?year=`) to a TroopTrack member.
 //!   POST /admin/scout-matching -> one matching action (`action=`): link exact names, suggest
 //!                                 likely matches, accept/reject a suggestion, link, unlink.
@@ -147,6 +150,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/annual-fees", get(annual_fees_page))
         .route("/admin/annual-fees.csv", get(annual_fees_csv))
         .route("/admin/trooptrack", get(trooptrack_page).post(trooptrack_sync))
+        .route("/admin/members", get(members_page).post(members_action))
         .route("/admin/scout-matching", get(matching_page).post(matching_action))
 }
 
@@ -242,7 +246,8 @@ async fn admin_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Respon
                  <p><a href=\"/admin/logout\">Log out</a></p>",
                 html_escape(&email),
                 tt = if st.trooptrack.is_some() {
-                    "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>"
+                    "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>\
+                     <p><a href=\"/admin/members\">Members (active or inactive)</a></p>"
                 } else {
                     ""
                 },
@@ -1009,7 +1014,7 @@ fn trooptrack_html(
         h += "</table></div>";
     }
 
-    h += "<p><a href=\"/admin\">Back to admin</a></p>";
+    h += "<p><a href=\"/admin/members\">Members (active or inactive)</a> · <a href=\"/admin\">Back to admin</a></p>";
     h
 }
 
@@ -1071,9 +1076,11 @@ async fn matching_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(
     let y = year.clone();
     let loaded = st
         .db
-        .call(move |c| Ok((db::annual_fee_years(c)?, db::fee_match_rows(c, &y)?, db::matchable_members(c)?)))
+        .call(move |c| {
+            Ok((db::annual_fee_years(c)?, db::fee_match_rows(c, &y)?, db::matchable_members(c)?, db::inactive_member_ids(c)?))
+        })
         .await;
-    let (years, rows, members) = match loaded {
+    let (years, rows, members, inactive) = match loaded {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("admin: loading scout matching failed: {e:#}");
@@ -1084,7 +1091,7 @@ async fn matching_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(
     let notice = q.notice.as_deref().and_then(matching_notice);
     private_page(
         "Match scouts to TroopTrack",
-        &matching_html(&year, &years, &rows, &members, notice),
+        &matching_html(&year, &years, &rows, &members, &inactive, notice),
     )
 }
 
@@ -1177,6 +1184,7 @@ fn matching_html(
     years: &[String],
     rows: &[db::FeeMatchRow],
     members: &[db::TtUser],
+    inactive: &std::collections::HashSet<i64>,
     notice: Option<(bool, String)>,
 ) -> String {
     let esc = |s: &str| html_escape(s);
@@ -1243,7 +1251,12 @@ fn matching_html(
     let options: String = members
         .iter()
         .map(|m| {
-            let note = if m.kind == db::MemberKind::Unknown { " (unclassified)" } else { "" };
+            let note = match (m.kind == db::MemberKind::Unknown, inactive.contains(&m.tt_user_id)) {
+                (true, true) => " (unclassified, inactive)",
+                (true, false) => " (unclassified)",
+                (false, true) => " (inactive)",
+                (false, false) => "",
+            };
             format!("<option value=\"{}\">{}, {}{note}</option>", m.tt_user_id, esc(&m.last_name), esc(&m.first_name))
         })
         .collect();
@@ -1306,6 +1319,186 @@ fn matching_html(
         h += "</table></div>";
     }
 
+    h += "<p><a href=\"/admin/trooptrack\">TroopTrack sync</a> · <a href=\"/admin\">Back to admin</a></p>";
+    h
+}
+
+// ---- Members: the local active flag ----------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct MembersQuery {
+    /// youth (default), adult, unknown or all.
+    kind: Option<String>,
+    /// all (default), active or inactive.
+    status: Option<String>,
+    /// name (default) or last (most recent campout first).
+    sort: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MembersForm {
+    tt_user_id: i64,
+    active: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    sort: String,
+}
+
+/// The filter values, each limited to the known choices.
+fn members_filters(kind: Option<&str>, status: Option<&str>, sort: Option<&str>) -> (&'static str, &'static str, &'static str) {
+    let kind = match kind {
+        Some("adult") => "adult",
+        Some("unknown") => "unknown",
+        Some("all") => "all",
+        _ => "youth",
+    };
+    let status = match status {
+        Some("active") => "active",
+        Some("inactive") => "inactive",
+        _ => "all",
+    };
+    let sort = if sort == Some("last") { "last" } else { "name" };
+    (kind, status, sort)
+}
+
+fn members_url(kind: &str, status: &str, sort: &str) -> String {
+    format!("/admin/members?kind={kind}&status={status}&sort={sort}")
+}
+
+async fn members_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<MembersQuery>) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    let filters = members_filters(q.kind.as_deref(), q.status.as_deref(), q.sort.as_deref());
+    let members = match st.db.call(|c| db::list_members(c)).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::error!("admin: loading members failed: {e:#}");
+            return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load members.");
+        }
+    };
+    tracing::info!(email, "admin viewed members");
+    let offset = st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset());
+    private_page("TroopTrack members", &members_html(&members, filters, offset))
+}
+
+async fn members_action(
+    State(st): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Form(form): Form<MembersForm>,
+) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    if foreign_origin(&st, &headers) {
+        tracing::warn!(email, "members action rejected: foreign origin");
+        return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
+    }
+    let active = match form.active.as_str() {
+        "1" => true,
+        "0" => false,
+        _ => return page(axum::http::StatusCode::BAD_REQUEST, "Unknown action."),
+    };
+    let (kind, status, sort) = members_filters(Some(&form.kind), Some(&form.status), Some(&form.sort));
+    let (id, by, now) = (form.tt_user_id, email.clone(), db::ts((st.now)()));
+    match st.db.call(move |c| db::set_member_active(c, id, active, &by, &now)).await {
+        Ok(true) => {
+            tracing::info!(email, tt_user_id = id, active, "member active flag set");
+            Redirect::to(&format!("{}#m{id}", members_url(kind, status, sort))).into_response()
+        }
+        Ok(false) => page(axum::http::StatusCode::NOT_FOUND, "No such member."),
+        Err(e) => {
+            tracing::error!(email, "setting member active failed: {e:#}");
+            page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not save that change.")
+        }
+    }
+}
+
+fn members_html(members: &[db::MemberRow], (kind, status, sort): (&str, &str, &str), offset: FixedOffset) -> String {
+    let esc = |s: &str| html_escape(s);
+    let kind_label = |k: db::MemberKind| match k {
+        db::MemberKind::Youth => "youth",
+        db::MemberKind::Adult => "adult",
+        db::MemberKind::Unknown => "unclassified",
+    };
+    let of_kind: Vec<&db::MemberRow> =
+        members.iter().filter(|m| kind == "all" || m.user.kind.as_str() == kind).collect();
+    let active_n = of_kind.iter().filter(|m| m.active).count();
+    let mut shown: Vec<&db::MemberRow> = of_kind
+        .iter()
+        .copied()
+        .filter(|m| match status {
+            "active" => m.active,
+            "inactive" => !m.active,
+            _ => true,
+        })
+        .collect();
+    if sort == "last" {
+        // Most recent campout first; never attended last, by name (the list's order).
+        shown.sort_by(|a, b| b.last_attended.cmp(&a.last_attended));
+    }
+
+    let select = |name: &str, current: &str, opts: &[(&str, &str)]| {
+        let o: String = opts
+            .iter()
+            .map(|(v, l)| format!("<option value=\"{v}\"{}>{l}</option>", if *v == current { " selected" } else { "" }))
+            .collect();
+        format!("<select name=\"{name}\">{o}</select>")
+    };
+    let mut h = String::from("<h1>TroopTrack members</h1>");
+    h += "<p>Active is kept here only (TroopTrack has no such field) and a sync never changes it. Mark \
+          members inactive when they've stopped coming; it's for sorting and filtering, and doesn't \
+          stop anything.</p>";
+    if members.is_empty() {
+        h += "<p class=\"alert\">No TroopTrack members on file. <a href=\"/admin/trooptrack\">Sync from TroopTrack</a> first.</p>";
+        h += "<p><a href=\"/admin\">Back to admin</a></p>";
+        return h;
+    }
+    h += &format!(
+        "<form method=\"get\" action=\"/admin/members\">{} {} {} <button type=\"submit\">Show</button></form>",
+        select("kind", kind, &[("youth", "Youth"), ("adult", "Adults"), ("unknown", "Unclassified"), ("all", "Everyone")]),
+        select("status", status, &[("all", "active and inactive"), ("active", "active only"), ("inactive", "inactive only")]),
+        select("sort", sort, &[("name", "by name"), ("last", "by last campout")]),
+    );
+    h += &format!(
+        "<p>{} members: {active_n} active, {} inactive. Showing {}.</p>",
+        of_kind.len(),
+        of_kind.len() - active_n,
+        shown.len()
+    );
+    if shown.is_empty() {
+        h += "<p><a href=\"/admin\">Back to admin</a></p>";
+        return h;
+    }
+    h += "<div class=\"scroll\"><table><tr><th>Name</th><th>Kind</th><th>Campouts attended</th><th>Last campout</th>\
+          <th>Status</th><th></th></tr>";
+    for m in shown {
+        let u = &m.user;
+        let (state, button, to) = if m.active { ("active", "Mark inactive", "0") } else { ("inactive", "Mark active", "1") };
+        let state = match &m.active_set {
+            Some((by, at)) => format!("<span title=\"set by {} on {}\">{state}</span>", esc(by), local_date(at, offset)),
+            None => state.to_string(),
+        };
+        h += &format!(
+            "<tr id=\"m{id}\"{dim}><td>{} {}</td><td>{}</td><td class=\"n\">{}</td><td>{}</td><td>{state}</td>\
+             <td><form method=\"post\" action=\"/admin/members\" style=\"display:inline\">\
+             <input type=\"hidden\" name=\"tt_user_id\" value=\"{id}\"><input type=\"hidden\" name=\"active\" value=\"{to}\">\
+             <input type=\"hidden\" name=\"kind\" value=\"{kind}\"><input type=\"hidden\" name=\"status\" value=\"{status}\">\
+             <input type=\"hidden\" name=\"sort\" value=\"{sort}\"><button type=\"submit\">{button}</button></form></td></tr>",
+            esc(&u.first_name),
+            esc(&u.last_name),
+            kind_label(u.kind),
+            m.attended,
+            m.last_attended.as_deref().map(|t| local_date(t, offset)).unwrap_or_default(),
+            id = u.tt_user_id,
+            dim = if m.active { "" } else { " style=\"color:#777\"" },
+        );
+    }
+    h += "</table></div>";
     h += "<p><a href=\"/admin/trooptrack\">TroopTrack sync</a> · <a href=\"/admin\">Back to admin</a></p>";
     h
 }
