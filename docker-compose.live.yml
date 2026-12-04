@@ -1,16 +1,23 @@
 # Live (real-money) deployment. Kept separate from docker-compose.yml, which is the Stripe sandbox
 # at dev.troop15.org, so the two can't share a database, env file or container name.
 #
-#   docker compose -f docker-compose.live.yml up -d --build
+#   GIT_DESCRIBE=$(git describe --always --dirty --tags) docker compose -f docker-compose.live.yml up -d --build
+#
+# Each build is tagged t15-fundraiser:<git describe> and keeps older tags for rollback: set
+# GIT_DESCRIBE to an older tag and run `up -d` without --build. Without GIT_DESCRIBE the image
+# is t15-fundraiser:dev and the app reports version "unknown".
 #
 # ~/secrets/greenery-live.env must contain sk_live_ / live whsec_ values (see README "Go live").
 name: t15-fundraiser-live
 
 services:
   t15-fundraiser:
+    image: t15-fundraiser:${GIT_DESCRIBE:-dev}
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        GIT_DESCRIBE: ${GIT_DESCRIBE:-unknown}
     environment:
       RUST_LOG: info
       BASE_URL: https://troop15.org

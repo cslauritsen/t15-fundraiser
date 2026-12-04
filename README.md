@@ -70,7 +70,9 @@ Live runs from `docker-compose.live.yml` (project `t15-fundraiser-live`, port 80
 
    `BASE_URL`, `TRUST_PROXY` and the data path are set in the compose file.
 4. Point the reverse proxy for `troop15.org` (HTTPS) at port 8081.
-5. `docker compose -f docker-compose.live.yml up -d --build`
+5. `GIT_DESCRIBE=$(git describe --always --dirty --tags) docker compose -f docker-compose.live.yml up -d --build`
+   (tags the image `t15-fundraiser:<version>`; to roll back, rerun `up -d` without `--build` with
+   `GIT_DESCRIBE` set to the earlier version, listed by `docker images t15-fundraiser`)
 6. Smoke test: buy one small item with a real card, confirm the webhook delivery succeeded in the
    Stripe dashboard and the order appears in `t15-fundraiser export`, then refund it.
 7. Reconcile: match each Stripe payout to a deposit in the troop account, using Stripe's payout
