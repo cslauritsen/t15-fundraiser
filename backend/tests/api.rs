@@ -20,6 +20,7 @@ use t15_fundraiser::{
     ratelimit::RateLimiter,
     router,
     stripe::{CreatedSession, PaymentProvider, SessionInfo, SessionRequest, sign},
+    trooptrack,
 };
 use axum_extra::extract::cookie::{Cookie, Key, PrivateCookieJar};
 use axum::response::IntoResponse;
@@ -101,6 +102,10 @@ fn harness() -> Harness {
 }
 
 fn harness_with(catalog: &str) -> Harness {
+    harness_full(catalog, None)
+}
+
+fn harness_full(catalog: &str, trooptrack: Option<trooptrack::TtConfig>) -> Harness {
     let stripe = Arc::new(FakeStripe::default());
     let db = Db::open_in_memory().unwrap();
     let clock = Arc::new(AtomicI64::new(utc("2026-10-01T12:00:00Z").timestamp()));
@@ -117,6 +122,7 @@ fn harness_with(catalog: &str) -> Harness {
         trust_proxy: false,
         admin_oidc: Arc::new(AdminOidc::dummy_for_tests("https://fundraiser.test")),
         cookie_key: cookie_key.clone(),
+        trooptrack: trooptrack.map(Arc::new),
     };
     Harness { app: router(state, None), db, stripe, clock, cookie_key }
 }
@@ -1091,4 +1097,191 @@ async fn admin_orders_csv_is_sorted_by_date_paid_ascending() {
     let (_, _, csv) = admin_get(&h, "/admin/export.csv", true).await;
     let ids: Vec<&str> = csv.lines().skip(1).map(|l| l.split(',').next().unwrap()).collect();
     assert_eq!(ids, [early.as_str(), late.as_str()]);
+}
+
+// ---- TroopTrack sync ------------------------------------------------------------------------
+
+/// A fake TroopTrack API on a random local port: user "treasurer" / "pw" signs in and gets
+/// token "tok"; every other endpoint requires that token. Returns the base URL.
+async fn fake_trooptrack() -> String {
+    use axum::{Json, http::HeaderMap, routing::{get, post}};
+    fn authed(h: &HeaderMap) -> bool {
+        h.get("x-partner-token").is_some_and(|v| v == "partner") && h.get("x-user-token").is_some_and(|v| v == "tok")
+    }
+    let app = Router::new()
+        .route(
+            "/v1/tokens",
+            post(|h: HeaderMap| async move {
+                let ok = h.get("x-username").is_some_and(|v| v == "treasurer")
+                    && h.get("x-user-password").is_some_and(|v| v == "pw");
+                if ok {
+                    (StatusCode::OK, Json(json!({"users": [{"token": "tok", "user_id": 1}]})))
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad login"})))
+                }
+            }),
+        )
+        .route(
+            "/v1/users",
+            get(|h: HeaderMap| async move {
+                if !authed(&h) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                (StatusCode::OK, Json(json!({"users": [
+                    {"user_id": 7, "first_name": "Alex", "last_name": "Smith", "youth": true},
+                    {"user_id": 8, "first_name": "Pat", "last_name": "Smith", "youth": false},
+                    {"user_id": 9, "first_name": "Sam", "last_name": "Doe"}
+                ]})))
+            }),
+        )
+        .route(
+            "/v1/events",
+            get(|h: HeaderMap| async move {
+                if !authed(&h) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                (StatusCode::OK, Json(json!({"events": [
+                    {"event_id": "101", "title": "Fall Campout", "event_type": "Campout", "activity_at": "2026-09-18T18:00:00.000-04:00"},
+                    {"event_id": "102", "title": "PLC", "event_type": "Meeting", "activity_at": "2026-09-20T19:00:00.000-04:00"}
+                ]})))
+            }),
+        )
+        .route(
+            "/v1/events/{id}",
+            get(|h: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>| async move {
+                if !authed(&h) || id != 101 {
+                    return (StatusCode::NOT_FOUND, Json(json!({})));
+                }
+                (StatusCode::OK, Json(json!({
+                    "event": {"event_id": 101, "title": "Fall Campout", "event_type": "Campout", "dues": "40.0"},
+                    "invitees": [
+                        {"user_id": 7, "name": "Alex Smith", "rsvp_status": "yes", "attended": "yes"},
+                        {"user_id": 8, "name": "Pat Smith", "rsvp_status": "yes", "attended": "yes"},
+                        {"user_id": 9, "name": "Sam Doe", "rsvp_status": "no", "attended": "no"}
+                    ]
+                })))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn tt_harness() -> Harness {
+    let base_url = fake_trooptrack().await;
+    harness_full(CATALOG, Some(trooptrack::TtConfig { base_url, partner_token: "partner".into() }))
+}
+
+/// POST the sync form as a signed-in admin.
+async fn tt_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/trooptrack")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(form.to_string())).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+const TT_FORM: &str = "username=treasurer&password=pw&start_on=2026-08-01&end_on=2027-07-31&event_types=Campout";
+
+#[tokio::test]
+async fn trooptrack_routes_redirect_when_signed_out() {
+    let h = tt_harness().await;
+    let (s, headers, _) = admin_get(&h, "/admin/trooptrack", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/trooptrack")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(TT_FORM))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.headers().get("location").unwrap(), "/admin");
+}
+
+#[tokio::test]
+async fn trooptrack_page_without_partner_token_says_sync_is_off() {
+    let h = harness();
+    let (s, _, html) = admin_get(&h, "/admin/trooptrack", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("TroopTrack sync is off"), "{html}");
+    assert!(!html.contains("<form"), "{html}");
+    let (_, _, admin) = admin_get(&h, "/admin", true).await;
+    assert!(!admin.contains("/admin/trooptrack"), "{admin}");
+}
+
+#[tokio::test]
+async fn trooptrack_page_defaults_to_the_catalog_scouting_year() {
+    let h = tt_harness().await;
+    let (_, headers, html) = admin_get(&h, "/admin/trooptrack", true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("name=\"start_on\" type=\"date\" required value=\"2026-08-01\""), "{html}");
+    assert!(html.contains("name=\"end_on\" type=\"date\" required value=\"2027-07-31\""), "{html}");
+    assert!(html.contains("value=\"Campout\""), "{html}");
+    assert!(html.contains("Not synced yet"), "{html}");
+    let (_, _, admin) = admin_get(&h, "/admin", true).await;
+    assert!(admin.contains("href=\"/admin/trooptrack\""), "{admin}");
+}
+
+#[tokio::test]
+async fn trooptrack_sync_stores_campout_attendance() {
+    let h = tt_harness().await;
+    let (s, html) = tt_post(&h, TT_FORM, Some("https://fundraiser.test")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("<strong>Synced.</strong> 3 members (1 youth), 1 events, 2 attendees."), "{html}");
+    assert!(html.contains("Event types in that date range: Campout, Meeting."), "{html}");
+    assert!(html.contains("1 members couldn't be classified"), "{html}");
+    assert!(html.contains("<td>Doe</td><td>Sam</td>"), "{html}");
+    assert!(html.contains("<td>Fall Campout</td>"), "{html}");
+    assert!(!html.contains("PLC"), "{html}");
+    assert!(html.contains("by admin@example.com"), "{html}");
+    // The form keeps the username but never echoes the password.
+    assert!(html.contains("value=\"treasurer\""), "{html}");
+    assert!(!html.contains("value=\"pw\""), "{html}");
+
+    let events = h.db.call(|c| db::list_tt_events(c)).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event.youth_fee.as_deref(), Some("40.0"));
+    assert_eq!((events[0].youth_attended, events[0].adults_attended, events[0].unknown_attended), (1, 1, 0));
+
+    // Syncing again is idempotent.
+    tt_post(&h, TT_FORM, None).await;
+    let n: i64 = h.db.call(|c| c.query_row("SELECT COUNT(*) FROM tt_attendance", [], |r| r.get(0))).await.unwrap();
+    assert_eq!(n, 3);
+}
+
+#[tokio::test]
+async fn trooptrack_sync_with_wrong_password_stores_nothing() {
+    let h = tt_harness().await;
+    let (s, html) = tt_post(&h, &TT_FORM.replace("password=pw", "password=nope"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("didn't accept that username and password"), "{html}");
+    assert!(html.contains("Not synced yet"), "{html}");
+    assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn trooptrack_sync_validates_the_form() {
+    let h = tt_harness().await;
+    let (_, html) = tt_post(&h, &TT_FORM.replace("end_on=2027-07-31", "end_on=2026-07-01"), None).await;
+    assert!(html.contains("must be after the start date"), "{html}");
+    let (_, html) = tt_post(&h, &TT_FORM.replace("end_on=2027-07-31", "end_on=2028-07-31"), None).await;
+    assert!(html.contains("at most 400 days"), "{html}");
+    let (_, html) = tt_post(&h, &TT_FORM.replace("password=pw", "password="), None).await;
+    assert!(html.contains("Enter your TroopTrack username and password"), "{html}");
+}
+
+#[tokio::test]
+async fn trooptrack_sync_refuses_a_foreign_origin() {
+    let h = tt_harness().await;
+    let (s, _) = tt_post(&h, TT_FORM, Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_none());
 }

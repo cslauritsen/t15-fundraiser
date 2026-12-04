@@ -11,6 +11,9 @@
 //!   GET /admin/orders    -> orders report: paid and needs-review orders, oldest payment first.
 //!   GET /admin/annual-fees     -> annual camping fee report for one scouting year (`?year=`).
 //!   GET /admin/annual-fees.csv -> annual fees CSV (all years, or `?year=`).
+//!   GET /admin/trooptrack      -> TroopTrack sync form, last sync, and the synced campouts.
+//!   POST /admin/trooptrack     -> sign in to TroopTrack with the submitted credentials, fetch
+//!                                 members, campouts and attendance, and store them.
 //!
 //! Every page except the login flow requires the session cookie and redirects to /admin
 //! without it. Pages with names or emails are sent with `Cache-Control: no-store`.
@@ -19,14 +22,17 @@
 //! session are kept in encrypted, HttpOnly cookies (`axum-extra`'s `PrivateCookieJar`) rather
 //! than server-side storage, so no session store is needed.
 
-use crate::{AppState, db, export};
+use crate::{AppState, db, export, trooptrack};
 use chrono::{DateTime, Datelike, FixedOffset};
 use axum::{
     Router,
+    Form,
     extract::{Query, State},
+    http::HeaderMap,
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
+use secrecy::SecretString;
 use axum_extra::extract::{
     PrivateCookieJar,
     cookie::{Cookie, SameSite},
@@ -137,6 +143,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/orders", get(orders_page))
         .route("/admin/annual-fees", get(annual_fees_page))
         .route("/admin/annual-fees.csv", get(annual_fees_csv))
+        .route("/admin/trooptrack", get(trooptrack_page).post(trooptrack_sync))
 }
 
 fn now_ts() -> i64 {
@@ -217,8 +224,14 @@ async fn admin_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Respon
                  <p><a href=\"/admin/orders\">View orders report</a></p>\
                  <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>\
                  {fees}\
+                 {tt}\
                  <p><a href=\"/admin/logout\">Log out</a></p>",
-                html_escape(&email)
+                html_escape(&email),
+                tt = if st.trooptrack.is_some() {
+                    "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>"
+                } else {
+                    ""
+                },
             ),
         );
     }
@@ -694,4 +707,293 @@ async fn annual_fees_csv(State(st): State<AppState>, jar: PrivateCookieJar, Quer
         buf,
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------------------------
+// TroopTrack sync
+// ---------------------------------------------------------------------------------------------
+
+/// Longest date range one sync may cover; one request per event, so keep it to about a year.
+const TT_MAX_RANGE_DAYS: i64 = 400;
+
+#[derive(Deserialize)]
+struct TtSyncForm {
+    username: String,
+    password: String,
+    start_on: String,
+    end_on: String,
+    event_types: String,
+}
+
+/// What the form shows: the last submission, or defaults.
+struct TtFormValues {
+    username: String,
+    start_on: String,
+    end_on: String,
+    event_types: String,
+}
+
+enum TtNotice {
+    Synced { run: db::TtSyncRun, youth: usize, unknown: usize, types_seen: Vec<String> },
+    Error(String),
+}
+
+async fn trooptrack_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    tracing::info!(email, "admin viewed trooptrack sync page");
+    render_trooptrack(&st, None, None).await
+}
+
+async fn trooptrack_sync(
+    State(st): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Form(form): Form<TtSyncForm>,
+) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    // The session cookie is SameSite=Lax, which already keeps it off cross-site POSTs; also
+    // refuse a POST whose Origin is some other site.
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|o| o.to_str().ok())
+        && origin != st.base_url
+    {
+        tracing::warn!(email, origin, "trooptrack sync rejected: foreign origin");
+        return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
+    }
+    let Some(cfg) = st.trooptrack.clone() else {
+        return Redirect::to("/admin/trooptrack").into_response();
+    };
+
+    let TtSyncForm { username, password, start_on, end_on, event_types } = form;
+    let password = SecretString::from(password);
+    let values = TtFormValues {
+        username: username.trim().to_string(),
+        start_on: start_on.trim().to_string(),
+        end_on: end_on.trim().to_string(),
+        event_types: event_types.trim().to_string(),
+    };
+    let fail = |msg: &str, values: TtFormValues| {
+        let st = st.clone();
+        let msg = msg.to_string();
+        async move { render_trooptrack(&st, Some(TtNotice::Error(msg)), Some(values)).await }
+    };
+
+    let parse = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+    let (Some(start), Some(end)) = (parse(&values.start_on), parse(&values.end_on)) else {
+        return fail("Enter both dates.", values).await;
+    };
+    if end < start || (end - start).num_days() > TT_MAX_RANGE_DAYS {
+        return fail(&format!("The end date must be after the start date, and at most {TT_MAX_RANGE_DAYS} days later."), values).await;
+    }
+    if values.username.is_empty() || secrecy::ExposeSecret::expose_secret(&password).is_empty() {
+        return fail("Enter your TroopTrack username and password.", values).await;
+    }
+    let types: Vec<String> =
+        values.event_types.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+
+    let started = std::time::Instant::now();
+    let req = trooptrack::SyncRequest {
+        username: values.username.clone(),
+        password,
+        start_on: start,
+        end_on: end,
+        event_types: types.clone(),
+    };
+    let result = match trooptrack::sync(&cfg, req).await {
+        Ok(r) => r,
+        Err(trooptrack::SyncError::BadLogin) => {
+            tracing::warn!(email, "trooptrack sync: sign-in rejected");
+            return fail("TroopTrack didn't accept that username and password.", values).await;
+        }
+        Err(e) => {
+            tracing::error!(email, "trooptrack sync failed: {e:#}");
+            return fail("Couldn't fetch from TroopTrack. Try again in a minute; if it keeps failing, check the server log.", values).await;
+        }
+    };
+
+    let snap = result.snapshot;
+    let attended: Vec<&db::TtAttendance> = snap.attendance.iter().filter(|a| a.attended).collect();
+    let run = db::TtSyncRun {
+        synced_by: email.clone(),
+        synced_at: db::ts((st.now)()),
+        start_on: start.to_string(),
+        end_on: end.to_string(),
+        event_types: types.join(", "),
+        users: snap.users.len() as i64,
+        events: snap.events.len() as i64,
+        attendees: attended.len() as i64,
+    };
+    let youth = snap.users.iter().filter(|u| u.kind == db::MemberKind::Youth).count();
+    let unknown = snap.users.iter().filter(|u| u.kind == db::MemberKind::Unknown).count();
+    let stored_run = run.clone();
+    if let Err(e) = st.db.call(move |c| db::store_tt_snapshot(c, &snap, &stored_run)).await {
+        tracing::error!(email, "trooptrack sync: storing failed: {e:#}");
+        return fail("Fetched from TroopTrack but couldn't save it. Check the server log.", values).await;
+    }
+    tracing::info!(
+        email,
+        users = run.users,
+        youth,
+        unknown,
+        events = run.events,
+        attendees = run.attendees,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "trooptrack sync stored"
+    );
+    let notice = TtNotice::Synced { run, youth, unknown, types_seen: result.event_types_seen.into_iter().collect() };
+    render_trooptrack(&st, Some(notice), Some(values)).await
+}
+
+async fn render_trooptrack(st: &AppState, notice: Option<TtNotice>, values: Option<TtFormValues>) -> Response {
+    let loaded = st
+        .db
+        .call(|c| Ok((db::last_tt_sync(c)?, db::list_tt_events(c)?, db::tt_users_of_unknown_kind(c)?)))
+        .await;
+    let (last, events, unknown) = match loaded {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("admin: loading trooptrack data failed: {e:#}");
+            return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load TroopTrack data.");
+        }
+    };
+    let values = values.unwrap_or_else(|| {
+        let (start, end) = st
+            .catalog
+            .annual_fee
+            .as_ref()
+            .and_then(|c| trooptrack::scouting_year_range(&c.scouting_year))
+            .unwrap_or_else(|| trooptrack::current_scouting_year_range((st.now)().date_naive()));
+        TtFormValues {
+            username: String::new(),
+            start_on: start.to_string(),
+            end_on: end.to_string(),
+            event_types: last.as_ref().map(|r| r.event_types.clone()).unwrap_or_else(|| "Campout".into()),
+        }
+    });
+    let offset = st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset());
+    private_page(
+        "TroopTrack sync",
+        &trooptrack_html(st.trooptrack.is_some(), notice.as_ref(), &values, last.as_ref(), &events, &unknown, offset),
+    )
+}
+
+fn trooptrack_html(
+    configured: bool,
+    notice: Option<&TtNotice>,
+    v: &TtFormValues,
+    last: Option<&db::TtSyncRun>,
+    events: &[db::TtEventSummary],
+    unknown: &[db::TtUser],
+    offset: FixedOffset,
+) -> String {
+    let esc = |s: &str| html_escape(s);
+    let mut h = String::from("<h1>TroopTrack sync</h1>");
+    if !configured {
+        h += "<p class=\"alert\">TroopTrack sync is off: set <code>TT_PARTNER_TOKEN</code> on the server.</p>";
+    }
+
+    match notice {
+        Some(TtNotice::Error(msg)) => h += &format!("<p class=\"alert\">{}</p>", esc(msg)),
+        Some(TtNotice::Synced { run, youth, unknown, types_seen }) => {
+            h += &format!(
+                "<p><strong>Synced.</strong> {} members ({youth} youth), {} events, {} attendees.</p>",
+                run.users, run.events, run.attendees
+            );
+            if *unknown > 0 {
+                h += &format!(
+                    "<p class=\"alert\">{unknown} members couldn't be classified as youth or adult; see the list below.</p>"
+                );
+            }
+            if !types_seen.is_empty() {
+                h += &format!(
+                    "<p>Event types in that date range: {}.</p>",
+                    types_seen.iter().map(|t| esc(t)).collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+        None => {}
+    }
+
+    match last {
+        Some(r) => {
+            h += &format!(
+                "<p>Last sync {} by {}: {} to {}, event types “{}”.</p>",
+                local_date(&r.synced_at, offset),
+                esc(&r.synced_by),
+                esc(&r.start_on),
+                esc(&r.end_on),
+                esc(&r.event_types),
+            )
+        }
+        None => h += "<p>Not synced yet.</p>",
+    }
+
+    if configured {
+        h += &format!(
+            "<form method=\"post\" action=\"/admin/trooptrack\">\
+             <p><label>TroopTrack username<br><input name=\"username\" autocomplete=\"username\" required value=\"{}\"></label></p>\
+             <p><label>TroopTrack password<br><input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label></p>\
+             <p><label>From <input name=\"start_on\" type=\"date\" required value=\"{}\"></label> \
+                <label>to <input name=\"end_on\" type=\"date\" required value=\"{}\"></label></p>\
+             <p><label>Event types (comma-separated; blank for all)<br><input name=\"event_types\" size=\"40\" value=\"{}\"></label></p>\
+             <p><button type=\"submit\">Sync from TroopTrack</button></p>\
+             <p><small>Your TroopTrack password is used once, to sign in for this sync, and is not saved. \
+             Syncing can take a minute.</small></p>\
+             </form>",
+            esc(&v.username),
+            esc(&v.start_on),
+            esc(&v.end_on),
+            esc(&v.event_types),
+        );
+    }
+
+    if !unknown.is_empty() {
+        h += &format!(
+            "<h2 class=\"alert\">Members not classified as youth or adult ({})</h2><div class=\"scroll\"><table>\
+             <tr><th>Last name</th><th>First name</th><th>TroopTrack id</th></tr>",
+            unknown.len()
+        );
+        for u in unknown {
+            h += &format!(
+                "<tr><td>{}</td><td>{}</td><td class=\"n\">{}</td></tr>",
+                esc(&u.last_name),
+                esc(&u.first_name),
+                u.tt_user_id
+            );
+        }
+        h += "</table></div>";
+    }
+
+    h += &format!("<h2>Synced events ({})</h2>", events.len());
+    if events.is_empty() {
+        h += "<p>None yet.</p>";
+    } else {
+        h += "<div class=\"scroll\"><table><tr><th>Date</th><th>Event</th><th>Type</th><th>Youth fee</th>\
+              <th>Youth attended</th><th>Adults attended</th><th>Unclassified attended</th></tr>";
+        for s in events {
+            let e = &s.event;
+            let unknown_cell = if s.unknown_attended > 0 {
+                format!("<span class=\"alert\">{}</span>", s.unknown_attended)
+            } else {
+                "0".into()
+            };
+            h += &format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>\
+                 <td class=\"n\">{}</td><td class=\"n\">{unknown_cell}</td></tr>",
+                e.activity_at.as_deref().map(|t| local_date(t, offset)).unwrap_or_default(),
+                esc(&e.title),
+                esc(&e.event_type),
+                esc(e.youth_fee.as_deref().unwrap_or("")),
+                s.youth_attended,
+                s.adults_attended,
+            );
+        }
+        h += "</table></div>";
+    }
+
+    h += "<p><a href=\"/admin\">Back to admin</a></p>";
+    h
 }

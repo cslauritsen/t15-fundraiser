@@ -61,8 +61,49 @@ CREATE TABLE annual_fees (
 CREATE INDEX annual_fees_session ON annual_fees(stripe_session_id);
 ";
 
+/// Version 3: a local copy of TroopTrack members, campouts and attendance, refreshed by an
+/// interactive sync from /admin/trooptrack (the TroopTrack token is too short-lived for a
+/// background job). Every sync replaces the attendance of the events it fetched.
+const SCHEMA_V3: &str = "
+CREATE TABLE tt_users (
+    tt_user_id   INTEGER PRIMARY KEY,
+    first_name   TEXT NOT NULL,
+    last_name    TEXT NOT NULL,
+    member_kind  TEXT NOT NULL CHECK (member_kind IN ('youth','adult','unknown')),
+    synced_at    TEXT NOT NULL
+);
+CREATE TABLE tt_events (
+    tt_event_id  INTEGER PRIMARY KEY,
+    title        TEXT NOT NULL,
+    event_type   TEXT NOT NULL,
+    activity_at  TEXT,
+    end_at       TEXT,
+    youth_fee    TEXT,
+    synced_at    TEXT NOT NULL
+);
+CREATE TABLE tt_attendance (
+    tt_event_id  INTEGER NOT NULL REFERENCES tt_events(tt_event_id) ON DELETE CASCADE,
+    tt_user_id   INTEGER NOT NULL,
+    name         TEXT NOT NULL,
+    rsvp_status  TEXT,
+    attended     INTEGER NOT NULL CHECK (attended IN (0, 1)),
+    PRIMARY KEY (tt_event_id, tt_user_id)
+);
+CREATE TABLE tt_sync_runs (
+    id           INTEGER PRIMARY KEY,
+    synced_by    TEXT NOT NULL,
+    synced_at    TEXT NOT NULL,
+    start_on     TEXT NOT NULL,
+    end_on       TEXT NOT NULL,
+    event_types  TEXT NOT NULL,
+    users        INTEGER NOT NULL,
+    events       INTEGER NOT NULL,
+    attendees    INTEGER NOT NULL
+);
+";
+
 /// Bring the schema up to date. Each step is additive and runs in its own transaction, so a
-/// fresh database gets v1 then v2, and an existing v1 database just gains the new table.
+/// fresh database gets every version in turn, and an existing one just gains the new tables.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -70,6 +111,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 2 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V2} PRAGMA user_version = 2; COMMIT;"))?;
+    }
+    if version < 3 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V3} PRAGMA user_version = 3; COMMIT;"))?;
     }
     Ok(())
 }
@@ -473,23 +517,220 @@ pub fn annual_fee_years(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     stmt.query_map([], |r| r.get(0))?.collect()
 }
 
+// ---------------------------------------------------------------------------------------------
+// TroopTrack copy
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberKind {
+    Youth,
+    Adult,
+    /// TroopTrack's user record didn't say; shown on the sync page so it can be fixed.
+    Unknown,
+}
+
+impl MemberKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemberKind::Youth => "youth",
+            MemberKind::Adult => "adult",
+            MemberKind::Unknown => "unknown",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "youth" => MemberKind::Youth,
+            "adult" => MemberKind::Adult,
+            _ => MemberKind::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TtUser {
+    pub tt_user_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub kind: MemberKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TtEvent {
+    pub tt_event_id: i64,
+    pub title: String,
+    pub event_type: String,
+    pub activity_at: Option<String>,
+    pub end_at: Option<String>,
+    /// TroopTrack's per-youth fee (`dues`), as TroopTrack formats it.
+    pub youth_fee: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TtAttendance {
+    pub tt_event_id: i64,
+    pub tt_user_id: i64,
+    pub name: String,
+    pub rsvp_status: Option<String>,
+    pub attended: bool,
+}
+
+/// Everything one sync fetched.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TtSnapshot {
+    pub users: Vec<TtUser>,
+    pub events: Vec<TtEvent>,
+    pub attendance: Vec<TtAttendance>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TtSyncRun {
+    pub synced_by: String,
+    pub synced_at: String,
+    pub start_on: String,
+    pub end_on: String,
+    pub event_types: String,
+    pub users: i64,
+    pub events: i64,
+    pub attendees: i64,
+}
+
+/// Store a sync in one transaction: users and events are upserted (people who have left the
+/// troop keep their row, so old campouts still resolve), and each fetched event's attendance is
+/// replaced wholesale. Events in the range that weren't fetched are left alone.
+pub fn store_tt_snapshot(conn: &mut Connection, snap: &TtSnapshot, run: &TtSyncRun) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for u in &snap.users {
+        tx.execute(
+            "INSERT INTO tt_users (tt_user_id, first_name, last_name, member_kind, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (tt_user_id) DO UPDATE SET first_name = excluded.first_name,
+                 last_name = excluded.last_name, member_kind = excluded.member_kind, synced_at = excluded.synced_at",
+            params![u.tt_user_id, u.first_name, u.last_name, u.kind.as_str(), run.synced_at],
+        )?;
+    }
+    for e in &snap.events {
+        tx.execute(
+            "INSERT INTO tt_events (tt_event_id, title, event_type, activity_at, end_at, youth_fee, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (tt_event_id) DO UPDATE SET title = excluded.title, event_type = excluded.event_type,
+                 activity_at = excluded.activity_at, end_at = excluded.end_at, youth_fee = excluded.youth_fee,
+                 synced_at = excluded.synced_at",
+            params![e.tt_event_id, e.title, e.event_type, e.activity_at, e.end_at, e.youth_fee, run.synced_at],
+        )?;
+        tx.execute("DELETE FROM tt_attendance WHERE tt_event_id = ?1", [e.tt_event_id])?;
+    }
+    for a in &snap.attendance {
+        tx.execute(
+            "INSERT OR REPLACE INTO tt_attendance (tt_event_id, tt_user_id, name, rsvp_status, attended)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![a.tt_event_id, a.tt_user_id, a.name, a.rsvp_status, a.attended],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO tt_sync_runs (synced_by, synced_at, start_on, end_on, event_types, users, events, attendees)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![run.synced_by, run.synced_at, run.start_on, run.end_on, run.event_types, run.users, run.events, run.attendees],
+    )?;
+    tx.commit()
+}
+
+pub fn last_tt_sync(conn: &Connection) -> rusqlite::Result<Option<TtSyncRun>> {
+    conn.query_row(
+        "SELECT synced_by, synced_at, start_on, end_on, event_types, users, events, attendees
+         FROM tt_sync_runs ORDER BY id DESC LIMIT 1",
+        [],
+        |r| {
+            Ok(TtSyncRun {
+                synced_by: r.get(0)?,
+                synced_at: r.get(1)?,
+                start_on: r.get(2)?,
+                end_on: r.get(3)?,
+                event_types: r.get(4)?,
+                users: r.get(5)?,
+                events: r.get(6)?,
+                attendees: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// A stored event with its attendance counts, split by member kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TtEventSummary {
+    pub event: TtEvent,
+    pub youth_attended: i64,
+    pub adults_attended: i64,
+    /// Attended, but the person isn't in `tt_users` or their kind is unknown.
+    pub unknown_attended: i64,
+}
+
+/// Stored events, oldest first.
+pub fn list_tt_events(conn: &Connection) -> rusqlite::Result<Vec<TtEventSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.tt_event_id, e.title, e.event_type, e.activity_at, e.end_at, e.youth_fee,
+                COALESCE(SUM(a.attended AND u.member_kind = 'youth'), 0),
+                COALESCE(SUM(a.attended AND u.member_kind = 'adult'), 0),
+                COALESCE(SUM(a.attended AND (u.member_kind IS NULL OR u.member_kind = 'unknown')), 0)
+         FROM tt_events e
+         LEFT JOIN tt_attendance a ON a.tt_event_id = e.tt_event_id
+         LEFT JOIN tt_users u ON u.tt_user_id = a.tt_user_id
+         GROUP BY e.tt_event_id
+         ORDER BY e.activity_at, e.tt_event_id",
+    )?;
+    stmt.query_map([], |r| {
+        Ok(TtEventSummary {
+            event: TtEvent {
+                tt_event_id: r.get(0)?,
+                title: r.get(1)?,
+                event_type: r.get(2)?,
+                activity_at: r.get(3)?,
+                end_at: r.get(4)?,
+                youth_fee: r.get(5)?,
+            },
+            youth_attended: r.get(6)?,
+            adults_attended: r.get(7)?,
+            unknown_attended: r.get(8)?,
+        })
+    })?
+    .collect()
+}
+
+/// Stored members whose youth/adult kind is unknown, by name.
+pub fn tt_users_of_unknown_kind(conn: &Connection) -> rusqlite::Result<Vec<TtUser>> {
+    let mut stmt = conn.prepare(
+        "SELECT tt_user_id, first_name, last_name, member_kind FROM tt_users WHERE member_kind = 'unknown'
+         ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE",
+    )?;
+    stmt.query_map([], |r| {
+        Ok(TtUser {
+            tt_user_id: r.get(0)?,
+            first_name: r.get(1)?,
+            last_name: r.get(2)?,
+            kind: MemberKind::parse(&r.get::<_, String>(3)?),
+        })
+    })?
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn fresh_database_gets_both_versions() {
+    fn fresh_database_gets_every_version() {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
         assert_eq!(annual_fee_years(&conn).unwrap(), Vec::<String>::new());
         // Idempotent.
         migrate(&conn).unwrap();
     }
 
     #[test]
-    fn v1_database_with_orders_migrates_to_v2() {
+    fn v1_database_with_orders_migrates_to_latest() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 1;")).unwrap();
         conn.execute(
@@ -503,10 +744,76 @@ mod tests {
         migrate(&conn).unwrap();
 
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
         let o = get_order(&conn, "o1").unwrap().unwrap();
         assert_eq!((o.status, o.total_cents, o.lines.len()), (OrderStatus::Paid, 3500, 1));
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    fn snapshot_run(at: &str) -> TtSyncRun {
+        TtSyncRun {
+            synced_by: "treasurer@example.org".into(),
+            synced_at: at.into(),
+            start_on: "2026-08-01".into(),
+            end_on: "2027-07-31".into(),
+            event_types: "Campout".into(),
+            users: 0,
+            events: 0,
+            attendees: 0,
+        }
+    }
+
+    fn user(id: i64, first: &str, kind: MemberKind) -> TtUser {
+        TtUser { tt_user_id: id, first_name: first.into(), last_name: "Smith".into(), kind }
+    }
+
+    fn event(id: i64) -> TtEvent {
+        TtEvent {
+            tt_event_id: id,
+            title: format!("Campout {id}"),
+            event_type: "Campout".into(),
+            activity_at: Some(format!("2026-09-{id:02}T18:00:00-04:00")),
+            end_at: None,
+            youth_fee: Some("$40.00".into()),
+        }
+    }
+
+    fn att(event: i64, user: i64, attended: bool) -> TtAttendance {
+        TtAttendance { tt_event_id: event, tt_user_id: user, name: format!("User {user}"), rsvp_status: None, attended }
+    }
+
+    #[test]
+    fn tt_snapshot_counts_attendance_by_kind_and_resync_replaces_it() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let snap = TtSnapshot {
+            users: vec![user(1, "Al", MemberKind::Youth), user(2, "Bo", MemberKind::Adult), user(3, "Cy", MemberKind::Unknown)],
+            events: vec![event(10)],
+            // User 4 isn't in tt_users at all; user 5 was invited but didn't go.
+            attendance: vec![att(10, 1, true), att(10, 2, true), att(10, 3, true), att(10, 4, true), att(10, 5, false)],
+        };
+        store_tt_snapshot(&mut conn, &snap, &snapshot_run("2026-10-01T00:00:00Z")).unwrap();
+
+        let ev = list_tt_events(&conn).unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0].youth_attended, ev[0].adults_attended, ev[0].unknown_attended), (1, 1, 2));
+        assert_eq!(tt_users_of_unknown_kind(&conn).unwrap(), vec![user(3, "Cy", MemberKind::Unknown)]);
+
+        // A later sync of the same event: the youth now shows as not attended, and the
+        // unknown member has been classified.
+        let snap2 = TtSnapshot {
+            users: vec![user(3, "Cy", MemberKind::Youth)],
+            events: vec![event(10)],
+            attendance: vec![att(10, 1, false), att(10, 3, true)],
+        };
+        store_tt_snapshot(&mut conn, &snap2, &snapshot_run("2026-10-02T00:00:00Z")).unwrap();
+        let ev = list_tt_events(&conn).unwrap();
+        assert_eq!((ev[0].youth_attended, ev[0].adults_attended, ev[0].unknown_attended), (1, 0, 0));
+        assert!(tt_users_of_unknown_kind(&conn).unwrap().is_empty());
+        // User 1 kept their row even though the second sync didn't include them.
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM tt_users", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(last_tt_sync(&conn).unwrap().unwrap().synced_at, "2026-10-02T00:00:00Z");
     }
 }

@@ -20,6 +20,9 @@ pub struct Config {
     /// Trust `X-Forwarded-For` for rate limiting (only behind a reverse proxy).
     pub trust_proxy: bool,
     pub allow_missing_images: bool,
+    /// TroopTrack partner token; without it the /admin TroopTrack sync is disabled.
+    pub tt_partner_token: Option<SecretString>,
+    pub tt_base_url: String,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -76,6 +79,11 @@ impl Config {
             oidc_client_secret: required_secret("OIDC_CLIENT_SECRET", "/run/secrets/client_secret")?.into(),
             trust_proxy: flag("TRUST_PROXY"),
             allow_missing_images: flag("ALLOW_MISSING_IMAGES"),
+            tt_partner_token: var("TT_PARTNER_TOKEN").map(Into::into),
+            tt_base_url: var("TT_BASE_URL")
+                .unwrap_or_else(|| trooptrack_api_client::DEFAULT_BASE_URL.into())
+                .trim_end_matches('/')
+                .to_string(),
         })
     }
 }

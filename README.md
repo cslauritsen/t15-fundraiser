@@ -140,6 +140,27 @@ date) with links to:
 - `/admin/annual-fees.csv?year=…`: the same CSV as `t15-fundraiser export-annual-fees`
   (all years without `year`).
 
+## TroopTrack sync
+
+`/admin/trooptrack` copies TroopTrack members (youth or adult), campouts and their attendance into
+the database (`tt_users`, `tt_events`, `tt_attendance`). Later, this will feed the report of scouts
+who camped without paying the annual fee. Set `TT_PARTNER_TOKEN` (and `TT_BASE_URL` if it isn't
+Troop 15's) to turn it on; without the token the page says the sync is off.
+
+TroopTrack user tokens last about an hour, so there's no background job. The person running it
+types their TroopTrack username and password into the form each time. That one request signs in,
+fetches everything and saves it, and neither the password nor the token is stored or logged. The
+date range defaults to the configured scouting year (August 1 to July 31). The event-type filter
+(default `Campout`) matches TroopTrack's event type case-insensitively, and after a sync the page
+lists every type it found in the range so the filter can be adjusted. Re-syncing replaces the
+attendance of the events it fetched.
+
+Members whose TroopTrack record doesn't say youth or adult are listed on the page as
+unclassified; `classify_member` in `backend/src/trooptrack.rs` decides this.
+
+The TroopTrack client is vendored in `vendor/trooptrack-api-client` until it's published; see the
+README there.
+
 ## Tests
 
     cargo test                                        # shared, backend unit + HTTP integration tests

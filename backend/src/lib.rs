@@ -6,6 +6,7 @@ pub mod db;
 pub mod export;
 pub mod ratelimit;
 pub mod stripe;
+pub mod trooptrack;
 
 use axum::{
     Json, Router,
@@ -58,6 +59,8 @@ pub struct AppState {
     pub admin_oidc: Arc<AdminOidc>,
     /// Encrypts the `/admin` session and login-flow cookies.
     pub cookie_key: Key,
+    /// TroopTrack sync settings; `None` hides the sync (no `TT_PARTNER_TOKEN`).
+    pub trooptrack: Option<Arc<trooptrack::TtConfig>>,
 }
 
 impl FromRef<AppState> for Key {

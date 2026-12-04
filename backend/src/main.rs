@@ -121,6 +121,9 @@ async fn serve() -> Result<()> {
         trust_proxy: cfg.trust_proxy,
         admin_oidc: Arc::new(admin_oidc),
         cookie_key: axum_extra::extract::cookie::Key::generate(),
+        trooptrack: cfg.tt_partner_token.map(|partner_token| {
+            Arc::new(t15_fundraiser::trooptrack::TtConfig { base_url: cfg.tt_base_url.clone(), partner_token })
+        }),
     };
     let app = router(state, Some(StaticDirs { static_dir: cfg.static_dir, frontend_dir: cfg.frontend_dir }));
 
