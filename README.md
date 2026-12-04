@@ -161,6 +161,30 @@ unclassified; `classify_member` in `backend/src/trooptrack.rs` decides this.
 The TroopTrack client is vendored in `vendor/trooptrack-api-client` until it's published; see the
 README there.
 
+## Scout matching
+
+Parents type scout names on the annual fee form ("Bobby Smith"); TroopTrack has the real roster
+("Robert Smith"). `/admin/scout-matching?year=…` links each fee row to a TroopTrack member
+(`scout_links`), so campout attendance can be compared with who paid. Sync TroopTrack first.
+
+- **Link exact name matches** links every row whose first and last name equal exactly one non-adult
+  member's, ignoring case and extra spaces. When there's more than one candidate (or none), the
+  row is left for review.
+- **Suggest likely matches** compares each unlinked row with the non-adult roster on the server
+  (`backend/src/name_match.rs`; nothing is sent anywhere) and stores at most one *suggestion* per
+  row, with a confidence and a short reason. It allows for common nicknames (a built-in table:
+  Bobby for Robert, Katie for Katherine), short forms (Alex for Alexander), typos (Jaro-Winkler
+  similarity via `strsim`), punctuation and Jr./III suffixes, and part of a hyphenated surname.
+  A row whose first name doesn't fit gets a low-confidence suggestion only when one scout has
+  that last name. When two members fit equally well ("Sam" for Samuel or Samantha) the row gets
+  no suggestion. Add missing nicknames to `NICKNAMES` there.
+- Each suggestion is **accepted** (it becomes a link) or **rejected**. A rejected pair is never
+  suggested again; the next run may offer the next-best member. Any row can also be linked by
+  hand from a list of members, or unlinked.
+
+Nothing is linked without the treasurer. Each link records who made it and how (exact name,
+accepted suggestion, or by hand).
+
 ## Tests
 
     cargo test                                        # shared, backend unit + HTTP integration tests

@@ -14,6 +14,9 @@
 //!   GET /admin/trooptrack      -> TroopTrack sync form, last sync, and the synced campouts.
 //!   POST /admin/trooptrack     -> sign in to TroopTrack with the submitted credentials, fetch
 //!                                 members, campouts and attendance, and store them.
+//!   GET /admin/scout-matching  -> link each annual fee row (`?year=`) to a TroopTrack member.
+//!   POST /admin/scout-matching -> one matching action (`action=`): link exact names, suggest
+//!                                 likely matches, accept/reject a suggestion, link, unlink.
 //!
 //! Every page except the login flow requires the session cookie and redirects to /admin
 //! without it. Pages with names or emails are sent with `Cache-Control: no-store`.
@@ -22,7 +25,7 @@
 //! session are kept in encrypted, HttpOnly cookies (`axum-extra`'s `PrivateCookieJar`) rather
 //! than server-side storage, so no session store is needed.
 
-use crate::{AppState, db, export, trooptrack};
+use crate::{AppState, db, export, name_match, trooptrack};
 use chrono::{DateTime, Datelike, FixedOffset};
 use axum::{
     Router,
@@ -144,6 +147,16 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/annual-fees", get(annual_fees_page))
         .route("/admin/annual-fees.csv", get(annual_fees_csv))
         .route("/admin/trooptrack", get(trooptrack_page).post(trooptrack_sync))
+        .route("/admin/scout-matching", get(matching_page).post(matching_action))
+}
+
+/// True for a POST whose `Origin` is some other site. The session cookie is SameSite=Lax, which
+/// already keeps it off cross-site POSTs; this refuses them outright as well.
+fn foreign_origin(st: &AppState, headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|o| o.to_str().ok())
+        .is_some_and(|origin| origin != st.base_url)
 }
 
 fn now_ts() -> i64 {
@@ -225,10 +238,16 @@ async fn admin_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Respon
                  <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>\
                  {fees}\
                  {tt}\
+                 {matching}\
                  <p><a href=\"/admin/logout\">Log out</a></p>",
                 html_escape(&email),
                 tt = if st.trooptrack.is_some() {
                     "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>"
+                } else {
+                    ""
+                },
+                matching = if st.catalog.annual_fee.is_some() {
+                    "<p><a href=\"/admin/scout-matching\">Match annual fee payments to TroopTrack scouts</a></p>"
                 } else {
                     ""
                 },
@@ -755,12 +774,8 @@ async fn trooptrack_sync(
     let Some(email) = current_admin(&st, &jar) else {
         return Redirect::to("/admin").into_response();
     };
-    // The session cookie is SameSite=Lax, which already keeps it off cross-site POSTs; also
-    // refuse a POST whose Origin is some other site.
-    if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|o| o.to_str().ok())
-        && origin != st.base_url
-    {
-        tracing::warn!(email, origin, "trooptrack sync rejected: foreign origin");
+    if foreign_origin(&st, &headers) {
+        tracing::warn!(email, "trooptrack sync rejected: foreign origin");
         return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
     }
     let Some(cfg) = st.trooptrack.clone() else {
@@ -995,5 +1010,302 @@ fn trooptrack_html(
     }
 
     h += "<p><a href=\"/admin\">Back to admin</a></p>";
+    h
+}
+
+// ---------------------------------------------------------------------------------------------
+// Matching annual fee rows to TroopTrack members
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct MatchingQuery {
+    year: Option<String>,
+    notice: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MatchingForm {
+    action: String,
+    year: String,
+    fee_id: Option<i64>,
+    tt_user_id: Option<String>,
+}
+
+/// The configured scouting year, else the newest with fee rows.
+async fn default_fee_year(st: &AppState) -> String {
+    if let Some(c) = &st.catalog.annual_fee {
+        return c.scouting_year.clone();
+    }
+    st.db.call(|c| db::annual_fee_years(c)).await.ok().and_then(|y| y.into_iter().next()).unwrap_or_default()
+}
+
+fn matching_url(year: &str, notice: Option<&str>) -> String {
+    match notice {
+        Some(n) => format!("/admin/scout-matching?year={}&notice={}", query_escape(year), query_escape(n)),
+        None => format!("/admin/scout-matching?year={}", query_escape(year)),
+    }
+}
+
+/// The message for a `?notice=` code. Codes are fixed strings (plus a count), never free text.
+fn matching_notice(code: &str) -> Option<(bool, String)> {
+    let (kind, n) = code.split_once(':').unwrap_or((code, ""));
+    let n: usize = n.parse().unwrap_or(0);
+    Some(match kind {
+        "exact" => (false, format!("Linked {n} exact name matches.")),
+        "suggested" if n == 0 => (false, "No new likely matches found. Link the rest by hand.".to_string()),
+        "suggested" => (false, format!("Found {n} likely matches. Accept or reject each one below.")),
+        "no-suggestion" => (true, "That suggestion is gone; the page has been refreshed.".to_string()),
+        "bad-link" => (true, "Pick a TroopTrack member to link.".to_string()),
+        _ => return None,
+    })
+}
+
+async fn matching_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<MatchingQuery>) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    let year = match q.year.map(|y| y.trim().to_string()).filter(|y| !y.is_empty()) {
+        Some(y) => y,
+        None => default_fee_year(&st).await,
+    };
+    let y = year.clone();
+    let loaded = st
+        .db
+        .call(move |c| Ok((db::annual_fee_years(c)?, db::fee_match_rows(c, &y)?, db::matchable_members(c)?)))
+        .await;
+    let (years, rows, members) = match loaded {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("admin: loading scout matching failed: {e:#}");
+            return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load scout matching.");
+        }
+    };
+    tracing::info!(email, year, rows = rows.len(), "admin viewed scout matching");
+    let notice = q.notice.as_deref().and_then(matching_notice);
+    private_page(
+        "Match scouts to TroopTrack",
+        &matching_html(&year, &years, &rows, &members, notice),
+    )
+}
+
+async fn matching_action(
+    State(st): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Form(form): Form<MatchingForm>,
+) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    if foreign_origin(&st, &headers) {
+        tracing::warn!(email, "scout matching action rejected: foreign origin");
+        return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
+    }
+    let year = form.year.trim().to_string();
+    let now = db::ts((st.now)());
+    let back = |notice: Option<&str>| Redirect::to(&matching_url(&year, notice)).into_response();
+    let failed = |e: anyhow::Error| {
+        tracing::error!(email, action = form.action, "scout matching action failed: {e:#}");
+        page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not save that change.")
+    };
+
+    match (form.action.as_str(), form.fee_id) {
+        ("auto", _) => {
+            let (y, by) = (year.clone(), email.clone());
+            match st.db.call(move |c| db::auto_link_exact(c, &y, &by, &now)).await {
+                Ok(n) => {
+                    tracing::info!(email, year, linked = n, "scout matching: exact links");
+                    back(Some(&format!("exact:{n}")))
+                }
+                Err(e) => failed(e),
+            }
+        }
+        ("suggest", _) => {
+            let y = year.clone();
+            let stored = st
+                .db
+                .call(move |c| {
+                    let (fees, roster, rejected) = (db::unlinked_fees(c, &y)?, db::matchable_members(c)?, db::rejected_pairs(c)?);
+                    let suggestions = name_match::suggest(&fees, &roster, &rejected);
+                    Ok((fees.len(), db::store_suggestions(c, &suggestions, &now)?))
+                })
+                .await;
+            match stored {
+                Ok((asked, n)) => {
+                    tracing::info!(email, year, asked, stored = n, "scout matching: suggestions");
+                    back(Some(&format!("suggested:{n}")))
+                }
+                Err(e) => failed(e),
+            }
+        }
+        ("accept", Some(fee_id)) => {
+            let by = email.clone();
+            match st.db.call(move |c| db::accept_suggestion(c, fee_id, &by, &now)).await {
+                Ok(true) => back(None),
+                Ok(false) => back(Some("no-suggestion")),
+                Err(e) => failed(e),
+            }
+        }
+        ("reject", Some(fee_id)) => {
+            let by = email.clone();
+            match st.db.call(move |c| db::reject_suggestion(c, fee_id, &by, &now)).await {
+                Ok(()) => back(None),
+                Err(e) => failed(e),
+            }
+        }
+        ("link", Some(fee_id)) => {
+            let Some(user) = form.tt_user_id.as_deref().and_then(|u| u.trim().parse::<i64>().ok()) else {
+                return back(Some("bad-link"));
+            };
+            let by = email.clone();
+            match st.db.call(move |c| db::link_manual(c, fee_id, user, &by, &now)).await {
+                Ok(true) => back(None),
+                Ok(false) => back(Some("bad-link")),
+                Err(e) => failed(e),
+            }
+        }
+        ("unlink", Some(fee_id)) => match st.db.call(move |c| db::unlink(c, fee_id)).await {
+            Ok(()) => back(None),
+            Err(e) => failed(e),
+        },
+        _ => page(axum::http::StatusCode::BAD_REQUEST, "Unknown action."),
+    }
+}
+
+fn matching_html(
+    year: &str,
+    years: &[String],
+    rows: &[db::FeeMatchRow],
+    members: &[db::TtUser],
+    notice: Option<(bool, String)>,
+) -> String {
+    let esc = |s: &str| html_escape(s);
+    let full = |u: &db::TtUser| format!("{} {}", u.first_name, u.last_name);
+    let hidden = |action: &str, fee_id: Option<i64>| {
+        format!(
+            "<input type=\"hidden\" name=\"action\" value=\"{action}\"><input type=\"hidden\" name=\"year\" value=\"{}\">{}",
+            esc(year),
+            fee_id.map(|id| format!("<input type=\"hidden\" name=\"fee_id\" value=\"{id}\">")).unwrap_or_default()
+        )
+    };
+    let button = |action: &str, fee_id: Option<i64>, label: &str| {
+        format!(
+            "<form method=\"post\" action=\"/admin/scout-matching\" style=\"display:inline\">{}<button type=\"submit\">{label}</button></form>",
+            hidden(action, fee_id)
+        )
+    };
+
+    let mut h = format!("<h1>Match scouts to TroopTrack {}</h1>", esc(year));
+    if years.len() > 1 {
+        let links: Vec<String> = years
+            .iter()
+            .map(|y| {
+                if y == year {
+                    format!("<strong>{}</strong>", esc(y))
+                } else {
+                    format!("<a href=\"{}\">{}</a>", matching_url(y, None), esc(y))
+                }
+            })
+            .collect();
+        h += &format!("<p>Scouting years: {}</p>", links.join(" · "));
+    }
+    if let Some((is_error, msg)) = notice {
+        h += &format!("<p{}>{}</p>", if is_error { " class=\"alert\"" } else { "" }, esc(&msg));
+    }
+    h += "<p>Each annual fee payment names a scout the way the parent typed it. Link each one to the scout's \
+          TroopTrack record so campout attendance can be checked against who paid.</p>";
+
+    let unlinked: Vec<&db::FeeMatchRow> = rows.iter().filter(|r| r.link.is_none()).collect();
+    let linked: Vec<&db::FeeMatchRow> = rows.iter().filter(|r| r.link.is_some()).collect();
+    let pending = unlinked.iter().filter(|r| r.suggestion.is_some()).count();
+    h += &format!(
+        "<table><tr><th>Payments (scouts)</th><td class=\"n\">{}</td></tr>\
+         <tr><th>Linked</th><td class=\"n\">{}</td></tr>\
+         <tr><th>Waiting for a match</th><td class=\"n\">{}</td></tr>\
+         <tr><th>Suggestions to review</th><td class=\"n\">{pending}</td></tr></table>",
+        rows.len(),
+        linked.len(),
+        unlinked.len(),
+    );
+
+    if members.is_empty() {
+        h += "<p class=\"alert\">No TroopTrack scouts on file. <a href=\"/admin/trooptrack\">Sync from TroopTrack</a> first.</p>";
+    } else if !unlinked.is_empty() {
+        h += "<p>";
+        h += &button("auto", None, "Link exact name matches");
+        h += " ";
+        h += &button("suggest", None, "Suggest likely matches");
+        h += "<br><small>Suggestions compare names on this server, allowing for nicknames (Bobby for Robert), \
+              short forms and typos. Nothing is linked until you accept it.</small>";
+        h += "</p>";
+    }
+
+    let options: String = members
+        .iter()
+        .map(|m| {
+            let note = if m.kind == db::MemberKind::Unknown { " (unclassified)" } else { "" };
+            format!("<option value=\"{}\">{}, {}{note}</option>", m.tt_user_id, esc(&m.last_name), esc(&m.first_name))
+        })
+        .collect();
+
+    h += &format!("<h2>Waiting for a match ({})</h2>", unlinked.len());
+    if unlinked.is_empty() {
+        h += "<p>Every payment is linked.</p>";
+    } else {
+        h += "<div class=\"scroll\"><table><tr><th>Scout as typed</th><th>Payer</th><th>Suggestion</th><th>Link by hand</th></tr>";
+        for r in &unlinked {
+            let f = &r.fee;
+            let suggestion = match &r.suggestion {
+                Some((s, u)) => format!(
+                    "<strong>{}</strong> <small>({} confidence: {})</small><br>{} {}",
+                    esc(&full(u)),
+                    esc(&s.confidence),
+                    esc(&s.reason),
+                    button("accept", Some(f.annual_fee_id), "Accept"),
+                    button("reject", Some(f.annual_fee_id), "Reject"),
+                ),
+                None => String::new(),
+            };
+            let manual = if members.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<form method=\"post\" action=\"/admin/scout-matching\">{}<select name=\"tt_user_id\" required>\
+                     <option value=\"\">Choose…</option>{options}</select> <button type=\"submit\">Link</button></form>",
+                    hidden("link", Some(f.annual_fee_id))
+                )
+            };
+            h += &format!(
+                "<tr><td>{} {}</td><td>{}</td><td>{suggestion}</td><td>{manual}</td></tr>",
+                esc(&f.scout_first_name),
+                esc(&f.scout_last_name),
+                esc(&f.payer_name),
+            );
+        }
+        h += "</table></div>";
+    }
+
+    h += &format!("<h2>Linked ({})</h2>", linked.len());
+    if !linked.is_empty() {
+        h += "<div class=\"scroll\"><table><tr><th>Scout as typed</th><th>TroopTrack scout</th><th>How</th><th></th></tr>";
+        for r in &linked {
+            let (u, method) = r.link.as_ref().expect("filtered to linked");
+            let how = match method.as_str() {
+                "exact" => "exact name",
+                "suggested" => "accepted suggestion",
+                _ => "by hand",
+            };
+            h += &format!(
+                "<tr><td>{} {}</td><td>{}</td><td>{how}</td><td>{}</td></tr>",
+                esc(&r.fee.scout_first_name),
+                esc(&r.fee.scout_last_name),
+                esc(&full(u)),
+                button("unlink", Some(r.fee.annual_fee_id), "Unlink"),
+            );
+        }
+        h += "</table></div>";
+    }
+
+    h += "<p><a href=\"/admin/trooptrack\">TroopTrack sync</a> · <a href=\"/admin\">Back to admin</a></p>";
     h
 }

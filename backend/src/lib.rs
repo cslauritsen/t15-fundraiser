@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod config;
 pub mod db;
 pub mod export;
+pub mod name_match;
 pub mod ratelimit;
 pub mod stripe;
 pub mod trooptrack;

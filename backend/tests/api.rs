@@ -1285,3 +1285,159 @@ async fn trooptrack_sync_refuses_a_foreign_origin() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_none());
 }
+
+// ---- Scout matching -------------------------------------------------------------------------
+
+/// A harness with TroopTrack members and paid fees for "Bobby Smith", "Alex Jones" and
+/// "Katie Brwon".
+async fn matching_harness() -> Harness {
+    let h = harness();
+    let users = vec![
+        db::TtUser { tt_user_id: 7, first_name: "Robert".into(), last_name: "Smith".into(), kind: db::MemberKind::Youth },
+        db::TtUser { tt_user_id: 8, first_name: "Alex".into(), last_name: "Jones".into(), kind: db::MemberKind::Youth },
+        db::TtUser { tt_user_id: 9, first_name: "Katie".into(), last_name: "Brown".into(), kind: db::MemberKind::Youth },
+        db::TtUser { tt_user_id: 10, first_name: "Pat".into(), last_name: "Smith".into(), kind: db::MemberKind::Adult },
+    ];
+    let run = db::TtSyncRun {
+        synced_by: ADMIN.into(),
+        synced_at: "2026-10-01T00:00:00Z".into(),
+        start_on: "2026-08-01".into(),
+        end_on: "2027-07-31".into(),
+        event_types: "Campout".into(),
+        users: 4,
+        events: 0,
+        attendees: 0,
+    };
+    h.db.call(move |c| db::store_tt_snapshot(c, &db::TtSnapshot { users, ..Default::default() }, &run)).await.unwrap();
+    pay_fee(&h, &[("Bobby", "Smith"), ("Alex", "Jones"), ("Katie", "Brwon")], None).await;
+    h
+}
+
+/// POST a matching action; returns status and Location.
+async fn match_post(h: &Harness, form: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/scout-matching")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h))
+        .body(Body::from(format!("year=2026-2027&{form}")))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    (resp.status(), loc)
+}
+
+async fn fee_id(h: &Harness, first: &str) -> i64 {
+    let first = first.to_string();
+    h.db.call(move |c| c.query_row("SELECT id FROM annual_fees WHERE scout_first_name = ?1", [first], |r| r.get(0))).await.unwrap()
+}
+
+#[tokio::test]
+async fn scout_matching_redirects_when_signed_out() {
+    let h = harness();
+    let (s, headers, _) = admin_get(&h, "/admin/scout-matching", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/scout-matching")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("year=2026-2027&action=auto"))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.headers().get("location").unwrap(), "/admin");
+}
+
+#[tokio::test]
+async fn scout_matching_without_trooptrack_data_says_to_sync_first() {
+    let h = harness();
+    pay_fee(&h, &[("Bobby", "Smith")], None).await;
+    let (_, headers, html) = admin_get(&h, "/admin/scout-matching", true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("Sync from TroopTrack</a> first"), "{html}");
+    assert!(!html.contains("Suggest likely matches"), "{html}");
+    let (_, _, admin) = admin_get(&h, "/admin", true).await;
+    assert!(admin.contains("href=\"/admin/scout-matching\""), "{admin}");
+}
+
+#[tokio::test]
+async fn scout_matching_links_exact_names_then_suggestions_on_acceptance() {
+    let h = matching_harness().await;
+    let (_, _, html) = admin_get(&h, "/admin/scout-matching", true).await;
+    assert!(html.contains("<h2>Waiting for a match (3)</h2>"), "{html}");
+    assert!(html.contains("Suggest likely matches"), "{html}");
+    // Adults aren't offered for linking.
+    assert!(html.contains("Smith, Robert") && !html.contains("Smith, Pat"), "{html}");
+
+    let (s, loc) = match_post(&h, "action=auto").await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/scout-matching?year=2026-2027&notice=exact%3A1"));
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Linked 1 exact name matches."), "{html}");
+    assert!(html.contains("<td>Alex Jones</td><td>Alex Jones</td><td>exact name</td>"), "{html}");
+
+    let (bobby, katie) = (fee_id(&h, "Bobby").await, fee_id(&h, "Katie").await);
+    let (_, loc) = match_post(&h, "action=suggest").await;
+    assert_eq!(loc, "/admin/scout-matching?year=2026-2027&notice=suggested%3A2");
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Found 2 likely matches."), "{html}");
+    assert!(
+        html.contains("<strong>Robert Smith</strong> <small>(high confidence: “Bobby” is a common nickname for Robert; last name matches)</small>"),
+        "{html}"
+    );
+    assert!(html.contains("<strong>Katie Brown</strong> <small>(medium confidence: first name matches; last name “Brwon” looks like a typo of Brown)</small>"), "{html}");
+
+    // Suggestions don't count as links until accepted.
+    let links: i64 = h.db.call(|c| c.query_row("SELECT COUNT(*) FROM scout_links", [], |r| r.get(0))).await.unwrap();
+    assert_eq!(links, 1);
+    match_post(&h, &format!("action=accept&fee_id={bobby}")).await;
+    match_post(&h, &format!("action=reject&fee_id={katie}")).await;
+
+    let (_, _, html) = admin_get(&h, "/admin/scout-matching", true).await;
+    assert!(html.contains("<td>Bobby Smith</td><td>Robert Smith</td><td>accepted suggestion</td>"), "{html}");
+    assert!(html.contains("<h2>Waiting for a match (1)</h2>"), "{html}");
+    assert!(!html.contains("looks like a typo"), "{html}");
+    // The rejected pair isn't suggested again.
+    let (_, loc) = match_post(&h, "action=suggest").await;
+    assert!(loc.ends_with("notice=suggested%3A0"), "{loc}");
+
+    // Link Katie by hand instead, then undo it.
+    let (_, loc) = match_post(&h, &format!("action=link&fee_id={katie}&tt_user_id=9")).await;
+    assert_eq!(loc, "/admin/scout-matching?year=2026-2027");
+    let (_, _, html) = admin_get(&h, "/admin/scout-matching", true).await;
+    assert!(html.contains("<td>Katie Brwon</td><td>Katie Brown</td><td>by hand</td>"), "{html}");
+    assert!(html.contains("Every payment is linked."), "{html}");
+    assert!(!html.contains("Suggest likely matches"), "{html}");
+    match_post(&h, &format!("action=unlink&fee_id={katie}")).await;
+    let (_, _, html) = admin_get(&h, "/admin/scout-matching", true).await;
+    assert!(html.contains("<h2>Waiting for a match (1)</h2>"), "{html}");
+}
+
+#[tokio::test]
+async fn scout_matching_reports_bad_links() {
+    let h = matching_harness().await;
+    let katie = fee_id(&h, "Katie").await;
+    let (_, loc) = match_post(&h, &format!("action=link&fee_id={katie}&tt_user_id=")).await;
+    assert!(loc.ends_with("notice=bad-link"), "{loc}");
+    let (_, loc) = match_post(&h, &format!("action=link&fee_id={katie}&tt_user_id=999")).await;
+    assert!(loc.ends_with("notice=bad-link"), "{loc}");
+    let (_, loc) = match_post(&h, &format!("action=accept&fee_id={katie}")).await;
+    assert!(loc.ends_with("notice=no-suggestion"), "{loc}");
+    let (s, _) = match_post(&h, "action=explode").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Unknown notice codes are ignored rather than echoed.
+    let (_, _, html) = admin_get(&h, "/admin/scout-matching?notice=%3Cscript%3E", true).await;
+    assert!(!html.contains("<script>"), "{html}");
+}
+
+#[tokio::test]
+async fn scout_matching_refuses_a_foreign_origin() {
+    let h = matching_harness().await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/scout-matching")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(&h))
+        .header("origin", "https://evil.example")
+        .body(Body::from("year=2026-2027&action=auto"))
+        .unwrap();
+    assert_eq!(h.app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+}

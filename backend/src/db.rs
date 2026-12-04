@@ -102,6 +102,35 @@ CREATE TABLE tt_sync_runs (
 );
 ";
 
+/// Version 4: links from annual fee rows (names typed by parents) to TroopTrack members.
+/// A link is only ever made by the treasurer or by an exact, unambiguous name match; fuzzy
+/// suggestions (`name_match`) wait in `match_suggestions` until accepted, and rejected pairs are
+/// remembered so they aren't suggested again.
+const SCHEMA_V4: &str = "
+CREATE TABLE scout_links (
+    annual_fee_id  INTEGER PRIMARY KEY REFERENCES annual_fees(id),
+    tt_user_id     INTEGER NOT NULL,
+    method         TEXT NOT NULL CHECK (method IN ('exact','suggested','manual')),
+    linked_by      TEXT NOT NULL,
+    linked_at      TEXT NOT NULL
+);
+CREATE INDEX scout_links_user ON scout_links(tt_user_id);
+CREATE TABLE match_suggestions (
+    annual_fee_id  INTEGER PRIMARY KEY REFERENCES annual_fees(id),
+    tt_user_id     INTEGER NOT NULL,
+    confidence     TEXT NOT NULL CHECK (confidence IN ('high','medium','low')),
+    reason         TEXT NOT NULL,
+    suggested_at   TEXT NOT NULL
+);
+CREATE TABLE match_rejections (
+    annual_fee_id  INTEGER NOT NULL REFERENCES annual_fees(id),
+    tt_user_id     INTEGER NOT NULL,
+    rejected_by    TEXT NOT NULL,
+    rejected_at    TEXT NOT NULL,
+    PRIMARY KEY (annual_fee_id, tt_user_id)
+);
+";
+
 /// Bring the schema up to date. Each step is additive and runs in its own transaction, so a
 /// fresh database gets every version in turn, and an existing one just gains the new tables.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -114,6 +143,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 3 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V3} PRAGMA user_version = 3; COMMIT;"))?;
+    }
+    if version < 4 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V4} PRAGMA user_version = 4; COMMIT;"))?;
     }
     Ok(())
 }
@@ -714,6 +746,203 @@ pub fn tt_users_of_unknown_kind(conn: &Connection) -> rusqlite::Result<Vec<TtUse
     .collect()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Matching fee rows to TroopTrack members
+// ---------------------------------------------------------------------------------------------
+
+/// An annual fee row as the matching page needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeeForMatch {
+    pub annual_fee_id: i64,
+    pub scout_first_name: String,
+    pub scout_last_name: String,
+    pub payer_name: String,
+    pub paid_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Suggestion {
+    pub annual_fee_id: i64,
+    pub tt_user_id: i64,
+    /// "high", "medium" or "low".
+    pub confidence: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeeMatchRow {
+    pub fee: FeeForMatch,
+    /// The linked member and how the link was made, if linked.
+    pub link: Option<(TtUser, String)>,
+    /// A pending suggestion (only on unlinked rows), with the suggested member.
+    pub suggestion: Option<(Suggestion, TtUser)>,
+}
+
+fn row_to_user(r: &rusqlite::Row, at: usize) -> rusqlite::Result<TtUser> {
+    Ok(TtUser {
+        tt_user_id: r.get(at)?,
+        first_name: r.get(at + 1)?,
+        last_name: r.get(at + 2)?,
+        kind: MemberKind::parse(&r.get::<_, String>(at + 3)?),
+    })
+}
+
+/// Every fee row of `year` with its link or pending suggestion, by scout last name.
+pub fn fee_match_rows(conn: &Connection, year: &str) -> rusqlite::Result<Vec<FeeMatchRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.scout_first_name, f.scout_last_name, f.payer_name, f.paid_at,
+                l.method, lu.tt_user_id, lu.first_name, lu.last_name, lu.member_kind,
+                s.confidence, s.reason, su.tt_user_id, su.first_name, su.last_name, su.member_kind
+         FROM annual_fees f
+         LEFT JOIN scout_links l ON l.annual_fee_id = f.id
+         LEFT JOIN tt_users lu ON lu.tt_user_id = l.tt_user_id
+         LEFT JOIN match_suggestions s ON s.annual_fee_id = f.id AND l.annual_fee_id IS NULL
+         LEFT JOIN tt_users su ON su.tt_user_id = s.tt_user_id
+         WHERE f.scouting_year = ?1
+         ORDER BY f.scout_last_name COLLATE NOCASE, f.scout_first_name COLLATE NOCASE, f.id",
+    )?;
+    stmt.query_map([year], |r| {
+        let fee = FeeForMatch {
+            annual_fee_id: r.get(0)?,
+            scout_first_name: r.get(1)?,
+            scout_last_name: r.get(2)?,
+            payer_name: r.get(3)?,
+            paid_at: r.get(4)?,
+        };
+        let link = match (r.get::<_, Option<String>>(5)?, r.get::<_, Option<i64>>(6)?) {
+            (Some(method), Some(_)) => Some((row_to_user(r, 6)?, method)),
+            _ => None,
+        };
+        let suggestion = match (r.get::<_, Option<String>>(10)?, r.get::<_, Option<i64>>(12)?) {
+            (Some(confidence), Some(tt_user_id)) => Some((
+                Suggestion { annual_fee_id: fee.annual_fee_id, tt_user_id, confidence, reason: r.get(11)? },
+                row_to_user(r, 12)?,
+            )),
+            _ => None,
+        };
+        Ok(FeeMatchRow { fee, link, suggestion })
+    })?
+    .collect()
+}
+
+/// Members a fee row can be linked to: everyone but known adults, by name.
+pub fn matchable_members(conn: &Connection) -> rusqlite::Result<Vec<TtUser>> {
+    let mut stmt = conn.prepare(
+        "SELECT tt_user_id, first_name, last_name, member_kind FROM tt_users WHERE member_kind != 'adult'
+         ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE, tt_user_id",
+    )?;
+    stmt.query_map([], |r| row_to_user(r, 0))?.collect()
+}
+
+/// Unlinked fee rows of `year`.
+pub fn unlinked_fees(conn: &Connection, year: &str) -> rusqlite::Result<Vec<FeeForMatch>> {
+    Ok(fee_match_rows(conn, year)?.into_iter().filter(|r| r.link.is_none()).map(|r| r.fee).collect())
+}
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Link every unlinked fee row of `year` whose first and last name equal exactly one matchable
+/// member's (ignoring case and extra spaces). Returns how many were linked.
+pub fn auto_link_exact(conn: &mut Connection, year: &str, by: &str, now: &str) -> rusqlite::Result<usize> {
+    let members = matchable_members(conn)?;
+    let fees = unlinked_fees(conn, year)?;
+    let tx = conn.transaction()?;
+    let mut n = 0;
+    for f in fees {
+        let key = (norm(&f.scout_first_name), norm(&f.scout_last_name));
+        let mut hits = members.iter().filter(|m| (norm(&m.first_name), norm(&m.last_name)) == key);
+        if let (Some(m), None) = (hits.next(), hits.next()) {
+            insert_link(&tx, f.annual_fee_id, m.tt_user_id, "exact", by, now)?;
+            n += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+fn insert_link(conn: &Connection, fee_id: i64, tt_user_id: i64, method: &str, by: &str, now: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO scout_links (annual_fee_id, tt_user_id, method, linked_by, linked_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (annual_fee_id) DO UPDATE SET tt_user_id = excluded.tt_user_id, method = excluded.method,
+             linked_by = excluded.linked_by, linked_at = excluded.linked_at",
+        params![fee_id, tt_user_id, method, by, now],
+    )?;
+    conn.execute("DELETE FROM match_suggestions WHERE annual_fee_id = ?1", [fee_id])?;
+    Ok(())
+}
+
+/// Link a fee row to a member the treasurer picked. False if either doesn't exist.
+pub fn link_manual(conn: &Connection, fee_id: i64, tt_user_id: i64, by: &str, now: &str) -> rusqlite::Result<bool> {
+    let ok: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM annual_fees WHERE id = ?1) AND EXISTS(SELECT 1 FROM tt_users WHERE tt_user_id = ?2)",
+        params![fee_id, tt_user_id],
+        |r| r.get(0),
+    )?;
+    if ok {
+        insert_link(conn, fee_id, tt_user_id, "manual", by, now)?;
+    }
+    Ok(ok)
+}
+
+/// Turn a fee row's pending suggestion into a link. False if there was none.
+pub fn accept_suggestion(conn: &Connection, fee_id: i64, by: &str, now: &str) -> rusqlite::Result<bool> {
+    let Some(tt_user_id) = conn
+        .query_row("SELECT tt_user_id FROM match_suggestions WHERE annual_fee_id = ?1", [fee_id], |r| r.get::<_, i64>(0))
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    insert_link(conn, fee_id, tt_user_id, "suggested", by, now)?;
+    Ok(true)
+}
+
+/// Drop a fee row's pending suggestion and remember the pair so it isn't suggested again.
+pub fn reject_suggestion(conn: &Connection, fee_id: i64, by: &str, now: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO match_rejections (annual_fee_id, tt_user_id, rejected_by, rejected_at)
+         SELECT annual_fee_id, tt_user_id, ?2, ?3 FROM match_suggestions WHERE annual_fee_id = ?1",
+        params![fee_id, by, now],
+    )?;
+    conn.execute("DELETE FROM match_suggestions WHERE annual_fee_id = ?1", [fee_id])?;
+    Ok(())
+}
+
+/// Every rejected (annual_fee_id, tt_user_id) pair.
+pub fn rejected_pairs(conn: &Connection) -> rusqlite::Result<std::collections::HashSet<(i64, i64)>> {
+    let mut stmt = conn.prepare("SELECT annual_fee_id, tt_user_id FROM match_rejections")?;
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+pub fn unlink(conn: &Connection, fee_id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM scout_links WHERE annual_fee_id = ?1", [fee_id])?;
+    Ok(())
+}
+
+/// Store new suggestions, replacing older ones for the same rows. Suggestions for rows that are
+/// linked by now, for unknown fee rows or members, or for a pair the treasurer already rejected
+/// are dropped. Returns how many were stored.
+pub fn store_suggestions(conn: &mut Connection, suggestions: &[Suggestion], now: &str) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let mut n = 0;
+    for s in suggestions {
+        n += tx.execute(
+            "INSERT INTO match_suggestions (annual_fee_id, tt_user_id, confidence, reason, suggested_at)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE EXISTS(SELECT 1 FROM annual_fees WHERE id = ?1)
+               AND EXISTS(SELECT 1 FROM tt_users WHERE tt_user_id = ?2)
+               AND NOT EXISTS(SELECT 1 FROM scout_links WHERE annual_fee_id = ?1)
+               AND NOT EXISTS(SELECT 1 FROM match_rejections WHERE annual_fee_id = ?1 AND tt_user_id = ?2)
+             ON CONFLICT (annual_fee_id) DO UPDATE SET tt_user_id = excluded.tt_user_id,
+                 confidence = excluded.confidence, reason = excluded.reason, suggested_at = excluded.suggested_at",
+            params![s.annual_fee_id, s.tt_user_id, s.confidence, s.reason, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,7 +952,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         assert_eq!(annual_fee_years(&conn).unwrap(), Vec::<String>::new());
         // Idempotent.
         migrate(&conn).unwrap();
@@ -744,7 +973,7 @@ mod tests {
         migrate(&conn).unwrap();
 
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         let o = get_order(&conn, "o1").unwrap().unwrap();
         assert_eq!((o.status, o.total_cents, o.lines.len()), (OrderStatus::Paid, 3500, 1));
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
@@ -815,5 +1044,97 @@ mod tests {
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM tt_users", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
         assert_eq!(last_tt_sync(&conn).unwrap().unwrap().synced_at, "2026-10-02T00:00:00Z");
+    }
+
+    /// One paid fee row for `year`; returns its id.
+    fn fee(conn: &mut Connection, year: &str, first: &str, last: &str) -> i64 {
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
+        let row = AnnualFeeRow {
+            payment_id: format!("af_{n}"),
+            line_no: 0,
+            status: FeeStatus::Paid,
+            review_reason: None,
+            scouting_year: year.into(),
+            scout_first_name: first.into(),
+            scout_last_name: last.into(),
+            amount_cents: 5000,
+            payer_name: "Parent".into(),
+            payer_email: "p@example.com".into(),
+            stripe_session_id: format!("cs_{n}"),
+            stripe_payment_intent_id: None,
+            paid_at: "2026-09-01T12:00:00Z".into(),
+        };
+        insert_fee_payment(conn, None, &[row], "now").unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn members(conn: &mut Connection, users: Vec<TtUser>) {
+        let snap = TtSnapshot { users, ..Default::default() };
+        store_tt_snapshot(conn, &snap, &snapshot_run("2026-10-01T00:00:00Z")).unwrap();
+    }
+
+    fn tt(id: i64, first: &str, last: &str, kind: MemberKind) -> TtUser {
+        TtUser { tt_user_id: id, first_name: first.into(), last_name: last.into(), kind }
+    }
+
+    #[test]
+    fn exact_links_need_one_unambiguous_non_adult_match() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        members(&mut conn, vec![
+            tt(1, "Alex", "Smith", MemberKind::Youth),
+            tt(2, "Jordan", "Lee", MemberKind::Youth),
+            tt(3, "Jordan", "Lee", MemberKind::Unknown),
+            tt(4, "Pat", "Doe", MemberKind::Adult),
+        ]);
+        let alex = fee(&mut conn, "2026-2027", " alex ", "SMITH");
+        let jordan = fee(&mut conn, "2026-2027", "Jordan", "Lee"); // two candidates
+        let pat = fee(&mut conn, "2026-2027", "Pat", "Doe"); // only an adult
+        let other_year = fee(&mut conn, "2025-2026", "Alex", "Smith");
+
+        assert_eq!(auto_link_exact(&mut conn, "2026-2027", "t@x", "now").unwrap(), 1);
+        let rows = fee_match_rows(&conn, "2026-2027").unwrap();
+        let link = |id: i64| rows.iter().find(|r| r.fee.annual_fee_id == id).unwrap().link.clone();
+        assert_eq!(link(alex).map(|(u, m)| (u.tt_user_id, m)), Some((1, "exact".to_string())));
+        assert!(link(jordan).is_none() && link(pat).is_none());
+        assert_eq!(unlinked_fees(&conn, "2025-2026").unwrap()[0].annual_fee_id, other_year);
+        // Running it again links nothing new.
+        assert_eq!(auto_link_exact(&mut conn, "2026-2027", "t@x", "now").unwrap(), 0);
+        assert_eq!(matchable_members(&conn).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn suggestions_are_accepted_rejected_and_not_repeated() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        members(&mut conn, vec![tt(1, "Robert", "Smith", MemberKind::Youth), tt(2, "Kate", "Jones", MemberKind::Youth)]);
+        let bobby = fee(&mut conn, "2026-2027", "Bobby", "Smith");
+        let katie = fee(&mut conn, "2026-2027", "Katie", "Jonse");
+        let sug = |f: i64, u: i64| Suggestion { annual_fee_id: f, tt_user_id: u, confidence: "high".into(), reason: "nickname".into() };
+
+        // Unknown member 99 and unknown fee row 999 are dropped.
+        let n = store_suggestions(&mut conn, &[sug(bobby, 1), sug(katie, 2), sug(katie, 99), sug(999, 1)], "now").unwrap();
+        assert_eq!(n, 2);
+        let rows = fee_match_rows(&conn, "2026-2027").unwrap();
+        assert!(rows.iter().all(|r| r.suggestion.is_some()));
+
+        assert!(accept_suggestion(&conn, bobby, "t@x", "now").unwrap());
+        assert!(!accept_suggestion(&conn, bobby, "t@x", "now").unwrap()); // suggestion consumed
+        reject_suggestion(&conn, katie, "t@x", "now").unwrap();
+
+        let rows = fee_match_rows(&conn, "2026-2027").unwrap();
+        let b = rows.iter().find(|r| r.fee.annual_fee_id == bobby).unwrap();
+        assert_eq!(b.link.as_ref().map(|(u, m)| (u.tt_user_id, m.as_str())), Some((1, "suggested")));
+        let k = rows.iter().find(|r| r.fee.annual_fee_id == katie).unwrap();
+        assert!(k.link.is_none() && k.suggestion.is_none());
+
+        // The rejected pair and the already-linked row aren't suggested again.
+        assert_eq!(store_suggestions(&mut conn, &[sug(katie, 2), sug(bobby, 2)], "now").unwrap(), 0);
+
+        // Manual link, then unlink.
+        assert!(link_manual(&conn, katie, 2, "t@x", "now").unwrap());
+        assert!(!link_manual(&conn, katie, 99, "t@x", "now").unwrap());
+        unlink(&conn, katie).unwrap();
+        assert_eq!(unlinked_fees(&conn, "2026-2027").unwrap().len(), 1);
     }
 }
