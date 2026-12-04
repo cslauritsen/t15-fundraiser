@@ -1,0 +1,15 @@
+# Vendored from troop15-mcp (crates/trooptrack-api-client @ 4cbf03c) until it is published.
+# Local changes: standalone manifest (no workspace inheritance) and rustls instead of native-tls,
+# matching the backend so the Docker image needs no OpenSSL. See README.md.
+[package]
+name = "trooptrack-api-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"

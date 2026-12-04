@@ -3302,12 +3302,14 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "shared",
+ "thiserror 1.0.69",
  "time",
  "tokio",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "trooptrack-api-client",
  "uuid",
 ]
 
@@ -3646,6 +3648,16 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "trooptrack-api-client"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
