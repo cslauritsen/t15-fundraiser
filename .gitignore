@@ -4,3 +4,6 @@
 .env
 *.pdf
 *delme*
+*.db
+*.db-*
+docker-compose.run.yml
