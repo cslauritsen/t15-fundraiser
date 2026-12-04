@@ -157,8 +157,9 @@ date range defaults to the configured scouting year (August 1 to July 31). The e
 lists every type it found in the range so the filter can be adjusted. Re-syncing replaces the
 attendance of the events it fetched.
 
-Members whose TroopTrack record doesn't say youth or adult are listed on the page as
-unclassified; `classify_member` in `backend/src/trooptrack.rs` decides this.
+Youth and adults are told apart by the `scout` flag on each TroopTrack user record (true for
+youth). Members without it are listed on the page as unclassified; `classify_member` in
+`backend/src/trooptrack.rs` decides this. Re-syncing updates the classification of every member.
 
 The TroopTrack client is vendored in `vendor/trooptrack-api-client` until it's published; see the
 README there.

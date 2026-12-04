@@ -1128,8 +1128,8 @@ async fn fake_trooptrack() -> String {
                     return (StatusCode::UNAUTHORIZED, Json(json!({})));
                 }
                 (StatusCode::OK, Json(json!({"users": [
-                    {"user_id": 7, "first_name": "Alex", "last_name": "Smith", "youth": true},
-                    {"user_id": 8, "first_name": "Pat", "last_name": "Smith", "youth": false},
+                    {"user_id": 7, "first_name": "Alex", "last_name": "Smith", "scout": true},
+                    {"user_id": 8, "first_name": "Pat", "last_name": "Smith", "scout": false},
                     {"user_id": 9, "first_name": "Sam", "last_name": "Doe"}
                 ]})))
             }),

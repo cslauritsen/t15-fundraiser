@@ -149,32 +149,15 @@ fn str_field(v: &Value, keys: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Whether a TroopTrack user is a youth or an adult. The users list isn't documented, so this
-/// looks at the likely fields; anything it can't decide is `Unknown` and listed on the sync
-/// page rather than guessed.
+/// Whether a TroopTrack user is a youth or an adult, from the `scout` flag on each record of
+/// `GET /v1/users` (true for youth members, false for parents and leaders). A record without it
+/// is `Unknown` and listed on the sync page rather than guessed.
 pub fn classify_member(u: &Value) -> MemberKind {
-    for key in ["youth", "is_youth"] {
-        if let Some(b) = u.get(key).and_then(Value::as_bool) {
-            return if b { MemberKind::Youth } else { MemberKind::Adult };
-        }
+    match u.get("scout").and_then(Value::as_bool) {
+        Some(true) => MemberKind::Youth,
+        Some(false) => MemberKind::Adult,
+        None => MemberKind::Unknown,
     }
-    for key in ["adult", "is_adult"] {
-        if let Some(b) = u.get(key).and_then(Value::as_bool) {
-            return if b { MemberKind::Adult } else { MemberKind::Youth };
-        }
-    }
-    for key in ["user_type", "member_type", "type", "role", "membership_type"] {
-        if let Some(s) = u.get(key).and_then(Value::as_str) {
-            let s = s.to_lowercase();
-            if s.contains("youth") || s.contains("scout") {
-                return MemberKind::Youth;
-            }
-            if s.contains("adult") || s.contains("leader") || s.contains("parent") || s.contains("guardian") {
-                return MemberKind::Adult;
-            }
-        }
-    }
-    MemberKind::Unknown
 }
 
 pub fn parse_users(v: &Value) -> Vec<TtUser> {
@@ -286,21 +269,19 @@ mod tests {
     }
 
     #[test]
-    fn members_are_classified_from_the_likely_fields() {
-        assert_eq!(classify_member(&json!({"youth": true})), MemberKind::Youth);
-        assert_eq!(classify_member(&json!({"youth": false})), MemberKind::Adult);
-        assert_eq!(classify_member(&json!({"is_adult": true})), MemberKind::Adult);
-        assert_eq!(classify_member(&json!({"user_type": "Youth"})), MemberKind::Youth);
-        assert_eq!(classify_member(&json!({"type": "Adult Leader"})), MemberKind::Adult);
+    fn members_are_classified_by_the_scout_flag() {
+        assert_eq!(classify_member(&json!({"scout": true})), MemberKind::Youth);
+        assert_eq!(classify_member(&json!({"scout": false})), MemberKind::Adult);
+        assert_eq!(classify_member(&json!({"scout": "true"})), MemberKind::Unknown);
         assert_eq!(classify_member(&json!({"first_name": "Pat"})), MemberKind::Unknown);
     }
 
     #[test]
     fn users_parse_bare_or_wrapped_with_names_split_when_needed() {
         let body = json!({"users": [
-            {"user_id": 7, "first_name": "Alex", "last_name": "Smith", "youth": true},
+            {"user_id": 7, "first_name": "Alex", "last_name": "Smith", "scout": true},
             {"id": "8", "name": "Jordan Lee Brown"},
-            {"user_id": 9, "name": "Doe, Sam", "user_type": "Adult"},
+            {"user_id": 9, "name": "Doe, Sam", "scout": false},
             {"first_name": "no id"}
         ]});
         let u = parse_users(&body);
