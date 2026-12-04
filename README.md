@@ -164,6 +164,15 @@ youth). Members without it are listed on the page as unclassified; `classify_mem
 The TroopTrack client is vendored in `vendor/trooptrack-api-client` until it's published; see the
 README there.
 
+## Members (active flag)
+
+`/admin/members` lists the synced TroopTrack members with how many synced campouts each attended
+and when they last did. Filter by youth, adults, unclassified or everyone, and by active or
+inactive; sort by name or by last campout. **Active** is kept in this app only (TroopTrack has no
+such field): members start active, the treasurer marks the ones who have faded away inactive,
+and a sync never changes it. It is for sorting and filtering and doesn't block anything; the
+scout matching page labels inactive members in its list.
+
 ## Scout matching
 
 Parents type scout names on the annual fee form ("Bobby Smith"); TroopTrack has the real roster
