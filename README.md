@@ -164,6 +164,11 @@ an IP address or `http` on another host. Develop on `http://localhost:3000`.
 `backend/src/auth/ceremony.rs`. They are not exercised in a real browser here; try the
 sign-in once in Chrome or Safari after deploying to the sandbox.
 
+**Browser check.** The automated tests use a software authenticator. `scripts/passkey-e2e.js` drives
+the whole flow (invite, enroll, recovery codes, sign-in, step-up, disabling an admin) in Chromium with a
+virtual authenticator; the header comment says how to run it against a throwaway database. Run it after
+changing anything in `backend/src/auth/` or the admin pages' headers.
+
 ## Annual camping fee
 
 `/annual-fee` lets a parent pay the troop's annual camping fee for one or more scouts in a single

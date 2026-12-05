@@ -218,7 +218,7 @@ that only when a second application needs it.
 ## 6. Flows
 
 All POST endpoints keep the existing `foreign_origin` check. Every page in this section is sent
-with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+with `Cache-Control: no-store` and `Referrer-Policy: same-origin` (not `no-referrer`: Chromium then sends `Origin: null` on same-site form posts, which the foreign-origin check refuses; found in the browser check).
 
 The browser side is one small script served at `/admin/webauthn.js`. It uses
 `PublicKeyCredential.parseCreationOptionsFromJSON`, `parseRequestOptionsFromJSON` and

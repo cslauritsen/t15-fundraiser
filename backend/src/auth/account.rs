@@ -62,7 +62,7 @@ fn auth_page(title: &str, body: &str) -> Response {
     let mut resp = Html(format!("<!doctype html><title>{}</title>{ADMIN_STYLE}{body}", html_escape(title))).into_response();
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     resp
 }
 

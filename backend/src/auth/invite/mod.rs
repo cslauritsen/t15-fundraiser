@@ -176,11 +176,11 @@ fn document(title: &str, body: &str) -> String {
 
 /// Auth pages are never cached and never leak their URL (it can hold a token) as a referrer.
 fn private_response(status: StatusCode, html: String) -> Response {
-    (status, [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")], Html(html)).into_response()
+    (status, [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "same-origin")], Html(html)).into_response()
 }
 
 fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
-    (status, [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")], Json(body)).into_response()
+    (status, [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "same-origin")], Json(body)).into_response()
 }
 
 fn json_error(status: StatusCode, msg: &str) -> Response {

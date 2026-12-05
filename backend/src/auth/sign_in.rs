@@ -74,7 +74,9 @@ pub(crate) fn step_up_required_response() -> Response {
 }
 
 fn no_referrer(resp: &mut Response) {
-    resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // `same-origin`, not `no-referrer`: with no-referrer Chromium sends `Origin: null` on same-site form
+    // posts, which `foreign_origin` rightly refuses. Cross-site requests still get no Referer.
+    resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
@@ -293,6 +295,6 @@ mod tests {
         let r = step_up_required_response();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         assert_eq!(r.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
-        assert_eq!(r.headers().get(header::REFERRER_POLICY).unwrap(), "no-referrer");
+        assert_eq!(r.headers().get(header::REFERRER_POLICY).unwrap(), "same-origin");
     }
 }

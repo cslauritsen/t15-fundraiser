@@ -1828,7 +1828,7 @@ async fn signed_out_admin_page_offers_passkey_sign_in() {
     let (status, headers, html) = admin_get(&h, "/admin", false).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers.get("cache-control").unwrap(), "no-store");
-    assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+    assert_eq!(headers.get("referrer-policy").unwrap(), "same-origin");
     for want in [
         "data-passkey-login",
         "Sign in with passkey",
@@ -2647,7 +2647,7 @@ mod invites {
         for p in &pages {
             assert_eq!((p.status, p.body.as_str()), (pages[0].status, pages[0].body.as_str()));
             assert_eq!(p.headers.get("cache-control").unwrap(), "no-store");
-            assert_eq!(p.headers.get("referrer-policy").unwrap(), "no-referrer");
+            assert_eq!(p.headers.get("referrer-policy").unwrap(), "same-origin");
         }
         // The ceremony endpoints refuse them alike.
         for t in [&used, &revoked, &expired, &"nonsense".to_string()] {
@@ -2662,7 +2662,7 @@ mod invites {
         for _ in 0..3 {
             let p = get(&h, &format!("/admin/invite/{token}")).await;
             assert_eq!(p.status, StatusCode::OK);
-            assert_eq!(p.headers.get("referrer-policy").unwrap(), "no-referrer");
+            assert_eq!(p.headers.get("referrer-policy").unwrap(), "same-origin");
             assert!(p.body.contains("new@example.org") && p.body.contains("data-passkey-register"), "{}", p.body);
             assert!(p.body.contains(&format!("data-start-url=\"/admin/invite/{token}/start\"")), "{}", p.body);
             assert!(p.body.contains(&format!("data-finish-url=\"/admin/invite/{token}/finish\"")), "{}", p.body);
@@ -2838,7 +2838,7 @@ mod invites {
         let r = post_form(&h, "/admin/users/invite", "email=Pat%40Example.org&display_name=+Pat+Q+", None).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
-        assert_eq!(r.headers.get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(r.headers.get("referrer-policy").unwrap(), "same-origin");
         assert!(r.body.contains("pat@example.org") && r.body.contains("2026-10-04 12:00 UTC"), "{}", r.body);
         let link = r.body.split("value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
         assert!(link.starts_with("https://fundraiser.test/admin/invite/"), "{link}");
@@ -2971,7 +2971,7 @@ mod invites {
         assert_eq!(p.status, StatusCode::OK);
         assert!(p.body.contains("name=\"email\"") && p.body.contains("name=\"code\""), "{}", p.body);
         assert_eq!(p.headers.get("cache-control").unwrap(), "no-store");
-        assert_eq!(p.headers.get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(p.headers.get("referrer-policy").unwrap(), "same-origin");
     }
 
     #[tokio::test]
