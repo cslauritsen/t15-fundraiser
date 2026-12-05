@@ -294,14 +294,21 @@ pub fn update_passkey(conn: &Connection, credential_id: &str, updated_passkey_js
 /// `hash_recovery_code` digests, never the codes themselves.
 pub fn replace_recovery_codes(conn: &mut Connection, user_id: i64, code_hashes: &[String], now: DateTime<Utc>) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM admin_recovery_codes WHERE user_id = ?1", [user_id])?;
+    replace_recovery_codes_in(&tx, user_id, code_hashes, now)?;
+    tx.commit()
+}
+
+/// `replace_recovery_codes` for a caller that already holds a transaction (SQLite cannot nest
+/// one), such as accepting an invitation, where the codes must commit together with the user.
+pub fn replace_recovery_codes_in(conn: &Connection, user_id: i64, code_hashes: &[String], now: DateTime<Utc>) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM admin_recovery_codes WHERE user_id = ?1", [user_id])?;
     for h in code_hashes {
-        tx.execute(
+        conn.execute(
             "INSERT INTO admin_recovery_codes (user_id, code_hash, created_at) VALUES (?1, ?2, ?3)",
             params![user_id, h, ts(now)],
         )?;
     }
-    tx.commit()
+    Ok(())
 }
 
 /// Spends a recovery code for the (lowercased) email. Returns the admin's id only if the code

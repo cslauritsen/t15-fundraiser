@@ -64,7 +64,7 @@ pub fn token_from_headers(headers: &HeaderMap) -> Option<String> {
     CookieJar::from_headers(headers).get(COOKIE_NAME).map(|c| c.value().to_string()).filter(|v| !v.is_empty())
 }
 
-fn user_agent(headers: &HeaderMap) -> String {
+pub(crate) fn user_agent(headers: &HeaderMap) -> String {
     headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
