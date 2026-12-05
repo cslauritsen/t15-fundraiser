@@ -20,7 +20,7 @@ catalog.yaml, static/images/   the items and their photos
 
     # terminal 1: API + static images on :8080
     cargo run -p t15-fundraiser
-    # terminal 2: SPA on :3000, proxying /api and /images to :8080
+    # terminal 2: SPA on :3000, proxying /api, /images and /admin to :8080
     cd frontend && trunk serve
     # terminal 3: forward Stripe webhooks (prints the whsec_ secret for .env)
     stripe listen --forward-to localhost:8080/api/stripe/webhook \
@@ -32,6 +32,12 @@ exported `STRIPE_SECRET_KEY` will silently win; `unset` it if Stripe returns 401
 server after editing `.env`.
 
 Test card: `4242 4242 4242 4242`, any future date and CVC.
+
+Open the site as **http://localhost:3000** (the default `BASE_URL` in `.env.example`), not
+`127.0.0.1`: passkeys are bound to the host name in `BASE_URL`, WebAuthn rejects IP addresses, and
+the server refuses to start with one. `/admin` works through the :3000 proxy for the same reason
+(it must be the origin `BASE_URL` names). Create your admin with
+`cargo run -p t15-fundraiser -- invite-admin you@example.org` and open the printed link.
 
 ## Production
 
@@ -50,9 +56,11 @@ Back up `DATABASE_PATH` (e.g. `sqlite3 data/fundraiser.db ".backup backup.db"`).
       -e BASE_URL=https://example.org t15-fundraiser
 
 The image bundles the binary, the SPA, `catalog.yaml` and `static/`; paths and `BIND_ADDR` are
-preset, so only `BASE_URL` and the Stripe keys are required. The SQLite database lives on the
-`/data` volume. Other commands: `docker exec t15 t15-fundraiser export`. Put HTTPS in front
-(and set `TRUST_PROXY=1`).
+preset, so only `BASE_URL` and the Stripe keys are required. `BASE_URL` must be an https hostname
+(passkeys; see "Admin sign-in" below). The SQLite database lives on the `/data` volume. Other
+commands: `docker exec t15 t15-fundraiser export`. Put HTTPS in front (and set `TRUST_PROXY=1`).
+The runtime image needs `libssl3` (installed in the Dockerfile) because the passkey library links
+OpenSSL.
 
 ### Go live
 
@@ -68,15 +76,26 @@ Live runs from `docker-compose.live.yml` (project `t15-fundraiser-live`, port 80
         STRIPE_SECRET_KEY=sk_live_...
         STRIPE_WEBHOOK_SECRET=whsec_...   # the live endpoint's, not the sandbox one
 
-   `BASE_URL`, `TRUST_PROXY` and the data path are set in the compose file.
+   `BASE_URL`, `TRUST_PROXY` and the data path are set in the compose file. There are no
+   Google/OIDC settings any more; delete `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` if an older file
+   still has them (the server logs one warning while they are set).
 4. Point the reverse proxy for `troop15.org` (HTTPS) at port 8081.
 5. `GIT_DESCRIBE=$(git describe --always --dirty --tags) docker compose -f docker-compose.live.yml up -d --build`
    (tags the image `t15-fundraiser:<version>`; to roll back, rerun `up -d` without `--build` with
    `GIT_DESCRIBE` set to the earlier version, listed by `docker images t15-fundraiser`)
-6. Smoke test: buy one small item with a real card, confirm the webhook delivery succeeded in the
+6. First admin: `docker exec <container> t15-fundraiser invite-admin <your email>`, open the printed
+   link, create a passkey and save the recovery codes. Until you do, nobody can sign in to
+   `/admin`; the shop and payments are unaffected. (Passkeys are per domain, so enroll on live
+   separately from the sandbox.) Then invite the other admins from `/admin/users`.
+7. Smoke test: buy one small item with a real card, confirm the webhook delivery succeeded in the
    Stripe dashboard and the order appears in `t15-fundraiser export`, then refund it.
-7. Reconcile: match each Stripe payout to a deposit in the troop account, using Stripe's payout
+8. Reconcile: match each Stripe payout to a deposit in the troop account, using Stripe's payout
    report and the export CSV.
+
+When moving from the old Google sign-in: remove the `admins:` list from `catalog.yaml` (the server
+refuses to start while it is there) and delete the Google OAuth client in the Google Cloud console
+once the new admins are enrolled. The database now holds the passkeys, so back it up as usual; a
+restore from before an enrollment loses that enrollment.
 
 ## Commands
 
@@ -85,23 +104,70 @@ Live runs from `docker-compose.live.yml` (project `t15-fundraiser-live`, port 80
     t15-fundraiser export-annual-fees [--year 2026-2027]
                                  annual camping fee payments (one row per scout) as CSV on stdout
     t15-fundraiser check-catalog validate catalog.yaml (incl. the annual_fee block), list items
+    t15-fundraiser invite-admin <email> [--name "Display Name"]
+                                 print a single-use link that lets that person create a passkey
+                                 and become an admin (see "Admin sign-in (passkeys)" below)
 
-## Admin CSV export (web)
+## Admin sign-in (passkeys)
 
-`GET /admin` (bookmark it; it's not linked from the site) offers the same CSV export as
-`t15-fundraiser export`, gated by Google sign-in:
+`/admin` (bookmark it; it isn't linked from the site) holds the reports and the CSV export
+(`GET /admin/export.csv`, the same data as `t15-fundraiser export`). Admins sign in with
+**passkeys** (WebAuthn: fingerprint, face, screen lock or a security key; no passwords) and are
+stored in the database along with their passkeys, recovery codes and sessions. The app sends no
+email. The full design is in `prompts/passkey_auth.prompt.md`.
 
-1. Create an OAuth2 client at https://console.cloud.google.com/apis/credentials (type
-   "Web application") with an authorized redirect URI of `{BASE_URL}/admin/callback`.
-2. Set `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` (see `.env.example`), or mount them as files at
-   `/run/secrets/client_id` and `/run/secrets/client_secret` (e.g. Docker/Podman secrets) —
-   an env var takes precedence over the secret file if both are present.
-3. Add the Google account email(s) allowed in to catalog.yaml's `admins` list.
+**First admin.** Run the command where the database lives, for example
+`docker exec <container> t15-fundraiser invite-admin you@example.org --name "Your Name"`. It needs
+only `BASE_URL`, `DATABASE_PATH` and optionally `INVITE_TTL_HOURS`, not the Stripe settings. Open
+the printed link, create a passkey, and save the ten recovery codes shown on the next page.
 
-Visiting `/admin` while signed out redirects into the Google login; on success it lands on a page
-with a "Download orders CSV" link (`/admin/export.csv`) and a logout link. The session is kept in
-an encrypted, HttpOnly cookie (no server-side session store), and is re-checked against the
-`admins` list on every request, so removing an email from catalog.yaml revokes access immediately.
+**Inviting others.** Any admin can open `/admin/users`, enter an email and a name, and copy the
+link shown. The link is shown once (only a hash is stored), works once, and expires after
+`INVITE_TTL_HOURS` (default 72, 1 to 720). Send it yourself. The invitee opens it, creates a
+passkey and gets their own recovery codes; opening the link does not use it up, only creating the
+passkey does. Revoke a pending invitation from the same page. Admins are all equal.
+
+**Recovery codes.** Each admin gets ten single-use codes, shown once after enrolling and after
+regenerating them on `/admin/account` (regenerating replaces the whole set). If you lose your
+passkey, go to `/admin/recover`, enter your email and one code; that signs you in once, and you
+should add a new passkey on `/admin/account` right away. `/admin/account` warns when two or fewer
+codes remain. Five wrong attempts for an email in 15 minutes pause recovery for it.
+
+**Your account** (`/admin/account`): add, rename and remove passkeys (the last one cannot be
+removed), regenerate recovery codes, and see your sessions (browser, when, how you signed in) with
+revoke buttons and "sign out everywhere else". Sessions do not expire by time: they last until you
+sign out (a POST button on `/admin`), revoke them, or an admin disables you.
+
+**Step-up.** Inviting, disabling or re-enabling an admin, revoking an invitation, adding or
+removing a passkey and regenerating recovery codes need a passkey check within the last 10
+minutes. Signing in counts; otherwise the page asks you to confirm with your passkey and you
+repeat the action.
+
+**Disabling admins.** `/admin/users` can disable and re-enable admins (never delete them, so the
+history of who did what stays intact). Disabling ends their sessions at once and blocks passkey
+and recovery-code sign-in; re-enabling brings back their passkeys and codes. You cannot disable
+yourself, so one active admin always remains.
+
+**Locked out.** Ask another admin to invite your email again from `/admin/users`: accepting that
+invitation replaces your passkeys and recovery codes and signs you out everywhere (the form says
+so). If no admin can get in, use the CLI: `invite-admin <email>` prints a link, and for a disabled
+admin it also re-enables them.
+
+**Passkeys are bound to the domain.** The host in `BASE_URL` is the WebAuthn relying-party ID, so
+the sandbox and live sites have separate passkeys, and changing the live domain later invalidates
+every passkey (recover everyone with `invite-admin`). WebAuthn rejects IP addresses, and browsers
+only offer passkeys on https or `localhost`, so `serve` refuses to start for `BASE_URL`s that are
+an IP address or `http` on another host. Develop on `http://localhost:3000`.
+
+**Tests.** The ceremonies are tested end to end against a software authenticator
+(`webauthn-authenticator-rs`, `softpasskey`) in `backend/tests/api.rs` and
+`backend/src/auth/ceremony.rs`. They are not exercised in a real browser here; try the
+sign-in once in Chrome or Safari after deploying to the sandbox.
+
+**Browser check.** The automated tests use a software authenticator. `scripts/passkey-e2e.js` drives
+the whole flow (invite, enroll, recovery codes, sign-in, step-up, disabling an admin) in Chromium with a
+virtual authenticator; the header comment says how to run it against a throwaway database. Run it after
+changing anything in `backend/src/auth/` or the admin pages' headers.
 
 ## Annual camping fee
 

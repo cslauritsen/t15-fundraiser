@@ -10,3 +10,8 @@ backend = "http://127.0.0.1:8080/api/"
 
 [[proxy]]
 backend = "http://127.0.0.1:8080/images/"
+
+# The admin pages are server-rendered by the backend. Passkeys bind to the origin BASE_URL names
+# (http://localhost:3000), so in dev they must be reached through this port, not :8080.
+[[proxy]]
+backend = "http://127.0.0.1:8080/admin"

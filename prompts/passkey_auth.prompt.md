@@ -218,7 +218,7 @@ that only when a second application needs it.
 ## 6. Flows
 
 All POST endpoints keep the existing `foreign_origin` check. Every page in this section is sent
-with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+with `Cache-Control: no-store` and `Referrer-Policy: same-origin` (not `no-referrer`: Chromium then sends `Origin: null` on same-site form posts, which the foreign-origin check refuses; found in the browser check).
 
 The browser side is one small script served at `/admin/webauthn.js`. It uses
 `PublicKeyCredential.parseCreationOptionsFromJSON`, `parseRequestOptionsFromJSON` and
@@ -432,3 +432,55 @@ credential material.
 6. Delete the Google OAuth client in the Google Cloud console.
 7. Back up the database as usual; it now holds the passkeys, so a restore from before an
    enrollment loses that enrollment.
+
+## 15. Implementation notes
+
+Deviations from the plan above that the implementation made on purpose. Everything else follows
+the plan.
+
+- **Challenge ids travel in the JSON body, not a cookie.** Every `start` endpoint answers
+  `{"challenge_id", "options"}` and every `finish` takes `{"challenge_id", "response"}`
+  (`webauthn.js` carries the id). The `admin_webauthn_challenges.id` comment in §4 about a cookie
+  is therefore stale. A challenge is a single-use row bound to its `kind`, and for step-up to the
+  signed-in user; invitation enrollment binds it to the invitation.
+- **Ceremony options.** The library's `mediation: "conditional"` is dropped from sign-in options
+  because sign-in is a button, not an autofill field. Registration requires a resident key.
+- **Recovery codes are shown by returning HTML.** The invitation `finish` endpoint answers
+  `{"html": ...}` with the code page, and sets the session cookie in the same response, so the
+  codes are rendered once and never re-fetchable.
+- **Step-up is a page, not a retry.** A stale session gets a 403 "Confirm it's you" page
+  (`sign_in::step_up_required_response`); its script runs `/admin/verify/start` and `/finish`
+  and sends the admin back to `/admin`, where they repeat the action. The failed request is not
+  replayed. Forms that need it carry `data-step-up`.
+- **Revoking an invitation also needs step-up.** The plan marks only creating one; revoking is
+  gated too, because it is cheap to confirm and it stops a stolen session from cancelling
+  invitations.
+- **Adding a passkey checks step-up on `start` only.** `finish` is tied to that `start` through
+  its challenge (5 minute life, inside the 10 minute window).
+- **Extractor and cookie reissue.** `auth::AdminSession` is the extractor (it redirects to
+  `/admin`); `Option<AdminSession>` is used where a page also renders signed out (`/admin`,
+  logout). Because an extractor cannot set headers, the extractor leaves the refreshed cookie in a
+  request extension and the `auth::reissue_session_cookie` middleware attaches it.
+- **Module layout.** `invite/` is a directory (`mod.rs` for invitations and the CLI function,
+  `recovery.rs` for recovery codes and `/admin/recover`). There is no `pages.rs`: the page shell
+  stays in `admin.rs` as `pub(crate)`, and each handler file builds its own HTML.
+- **`invite-admin` re-enables a disabled admin when it creates the invitation**, not when the
+  invitation is accepted. Inviting through the web form refuses disabled admins.
+- **Invitation status codes.** An unusable invitation page answers `410 Gone` with the generic
+  text; `start` and `finish` answer 410 with a JSON message.
+- **Recovery rate limit.** Once an email has 5 failures in 15 minutes, further attempts are
+  refused without being recorded, so recovery resumes when the oldest of those failures is 15
+  minutes old. A successful sign-in does not clear earlier failures. The per-address limiter is
+  one shared `auth_limiter` (10 per minute) across login start/finish, recovery and the
+  invitation start/finish endpoints; the step-up endpoints need a session and are not limited.
+- **V7 includes `admin_recovery_failures`** (with the index) in the same migration as the other
+  tables, and cleanup of old failures, expired challenges and invitations older than 30 days runs
+  whenever a challenge is created.
+- **Logout** redirects to `/` rather than `/admin` (some password managers would sign straight
+  back in), and works without a valid session (it only clears the cookie).
+- **Display names** are limited to 80 characters; the CLI defaults the name to the part of the
+  email before the `@`.
+- **Startup.** `serve` validates `BASE_URL` for passkeys first, before loading the catalog or
+  opening the database; `check-catalog`, `export` and `export-annual-fees` do not need it.
+- **Ceremony tests** use `webauthn-authenticator-rs` (`softpasskey`) as a dev-dependency; no
+  Playwright script was needed. Real-browser behaviour is untested in CI.

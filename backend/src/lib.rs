@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod annual_fee;
+pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod db;
@@ -12,14 +13,12 @@ pub mod trooptrack;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use admin::AdminOidc;
-use axum_extra::extract::cookie::Key;
 use catalog::Catalog;
 use chrono::{DateTime, Utc};
 use db::{Db, PaidOutcome, ts};
@@ -57,17 +56,14 @@ pub struct AppState {
     pub limiter: Arc<RateLimiter>,
     pub now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     pub trust_proxy: bool,
-    pub admin_oidc: Arc<AdminOidc>,
-    /// Encrypts the `/admin` session and login-flow cookies.
-    pub cookie_key: Key,
+    /// WebAuthn relying party built from `BASE_URL`.
+    pub ceremony: Arc<auth::ceremony::Ceremony>,
+    /// How long an admin invitation link stays valid (`INVITE_TTL_HOURS`).
+    pub invite_ttl: chrono::Duration,
+    /// Per-address budget for the unauthenticated auth endpoints (login, recovery, invitations).
+    pub auth_limiter: Arc<RateLimiter>,
     /// TroopTrack sync settings; `None` hides the sync (no `TT_PARTNER_TOKEN`).
     pub trooptrack: Option<Arc<trooptrack::TtConfig>>,
-}
-
-impl FromRef<AppState> for Key {
-    fn from_ref(state: &AppState) -> Self {
-        state.cookie_key.clone()
-    }
 }
 
 /// Where static files live; `None` in tests.
@@ -123,7 +119,11 @@ pub fn router(state: AppState, dirs: Option<StaticDirs>) -> Router {
         .route("/api/annual-fee/{payment_id}/status", get(annual_fee::status))
         .route("/api/stripe/webhook", post(webhook))
         .merge(checkout)
-        .merge(admin::routes())
+        .merge(
+            admin::routes()
+                .merge(auth::routes())
+                .layer(middleware::from_fn(auth::reissue_session_cookie)),
+        )
         .route("/api/{*rest}", any(|| async { ApiError::not_found() }));
 
     if let Some(d) = dirs {
@@ -165,11 +165,15 @@ async fn static_cache_headers(req: Request, next: Next) -> Response {
     resp
 }
 
-fn client_key(st: &AppState, req: &Request) -> String {
+pub(crate) fn client_key(st: &AppState, req: &Request) -> String {
+    client_key_for(st, req.headers(), req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()))
+}
+
+/// The per-client key for rate limiting, for handlers that do not hold the whole `Request`.
+pub(crate) fn client_key_for(st: &AppState, headers: &header::HeaderMap, peer: Option<std::net::IpAddr>) -> String {
     if st.trust_proxy {
         // The rightmost entry is the one our own proxy appended; earlier ones are client-controlled.
-        if let Some(ip) = req
-            .headers()
+        if let Some(ip) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit(',').next())
@@ -179,10 +183,7 @@ fn client_key(st: &AppState, req: &Request) -> String {
             return ip;
         }
     }
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip().to_string())
-        .unwrap_or_else(|| "unknown".into())
+    peer.map(|ip| ip.to_string()).unwrap_or_else(|| "unknown".into())
 }
 
 async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Response {

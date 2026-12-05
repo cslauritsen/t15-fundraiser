@@ -6,7 +6,7 @@ A simple purchase form where supporters of a scout troop buy from ~15 fixed-pric
 
 ## 2. Non-goals
 
-- User accounts, logins, or an admin UI (admin = read the DB / CSV export).
+- Customer accounts or logins. (There is a small `/admin` area for the troop's own admins, who sign in with passkeys; see `prompts/passkey_auth.prompt.md`. It is not part of the shopper flow.)
 - Inventory limits, discounts, coupons, sales tax calculation, or refunds inside the app (refunds are done in the Stripe dashboard).
 - Multi-tenant or multi-fundraiser support.
 - Horizontal scaling.
