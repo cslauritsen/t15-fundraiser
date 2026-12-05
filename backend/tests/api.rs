@@ -633,7 +633,7 @@ async fn unknown_api_paths_are_json_404() {
 }
 
 #[tokio::test]
-async fn admin_page_without_session_shows_sign_in_instead_of_redirecting_to_google() {
+async fn admin_page_without_session_shows_the_passkey_sign_in_page() {
     let h = harness();
     let (status, headers, html) = admin_get(&h, "/admin", false).await;
     assert_eq!(status, StatusCode::OK);

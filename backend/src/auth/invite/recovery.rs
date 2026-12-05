@@ -167,7 +167,8 @@ async fn recover(
             private_response(StatusCode::INTERNAL_SERVER_ERROR, form_page(Some("Something went wrong. Please try again.")))
         }
         Ok(Attempt::Failed) => {
-            tracing::warn!("recovery code sign-in failed for {email}");
+            // `{:?}` because the address is whatever the caller typed (no raw control characters in the log).
+            tracing::warn!("recovery code sign-in failed for {email:?}");
             private_response(StatusCode::UNAUTHORIZED, form_page(Some(FAILED)))
         }
         Ok(Attempt::Signed { session_token }) => {

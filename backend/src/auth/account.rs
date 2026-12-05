@@ -500,7 +500,7 @@ async fn users_page(State(st): State<AppState>, me: AdminSession, Query(q): Quer
          <h2>Invite an admin</h2>\
          <form method=\"post\" action=\"/admin/users/invite\" data-step-up>\
          <p><label>Email <input type=\"email\" name=\"email\" required></label></p>\
-         <p><label>Name <input name=\"display_name\" required maxlength=\"100\"></label></p>\
+         <p><label>Name <input name=\"display_name\" required maxlength=\"80\"></label></p>\
          <p class=\"alert\">Inviting the email of an existing admin replaces their passkeys and recovery codes and signs them out everywhere.</p>\
          <button type=\"submit\">Create invitation</button></form>\
          <h2>Invitations</h2>{invitations_html}\

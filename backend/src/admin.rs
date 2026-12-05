@@ -139,7 +139,7 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
 
 /// Revokes the session behind the cookie (if there is one) and clears the cookie. POST only, so
 /// a link or image on another site cannot sign an admin out.
-async fn admin_logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
+async fn admin_logout(State(st): State<AppState>, session: Option<AdminSession>, headers: HeaderMap) -> Response {
     if foreign_origin(&st, &headers) {
         return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
     }
@@ -150,7 +150,8 @@ async fn admin_logout(State(st): State<AppState>, headers: HeaderMap) -> Respons
             return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not log out. Please try again.");
         }
     };
-    tracing::info!("admin signed out");
+    // Logging out works without a valid session (it only clears the cookie), so the email may be absent.
+    tracing::info!("admin {} signed out", session.as_ref().map_or("(no session)", |s| s.email.as_str()));
     // Redirect to the homepage rather than back to /admin: some password managers auto-follow
     // a login redirect and would immediately sign back in, making logout look like a no-op loop.
     (CookieJar::new().add(cookie), Redirect::to("/")).into_response()
