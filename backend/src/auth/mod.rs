@@ -5,7 +5,9 @@
 //!   - `session`  the `admin_session` cookie and step-up check
 //!   - `ceremony` the only file that calls the WebAuthn library
 //!   - `sign_in`, `invite`, `account`  route handlers, one file per area
-//!   - `pages`    HTML helpers shared by those handlers
+//!
+//! The page shell (`ADMIN_STYLE`, `page`, `private_page`, `html_escape`, `foreign_origin`) lives
+//! in `admin.rs` and is `pub(crate)`.
 //!
 //! Handlers outside this module only need `AdminSession` (an extractor), `routes()` and
 //! `reissue_session_cookie`.
@@ -13,7 +15,6 @@
 pub mod account;
 pub mod ceremony;
 pub mod invite;
-pub mod pages;
 pub mod session;
 pub mod sign_in;
 pub mod store;
