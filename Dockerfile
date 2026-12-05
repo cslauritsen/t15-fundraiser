@@ -28,8 +28,9 @@ RUN cd frontend && trunk build --release
 
 # ---- runtime ----
 FROM debian:bookworm-slim AS runtime
+# libssl3: webauthn-rs links OpenSSL dynamically (the builder image, rust:bookworm, ships libssl-dev).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates sqlite3 \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 sqlite3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /app app \
     && mkdir /data && chown app /data

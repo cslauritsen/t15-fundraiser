@@ -151,11 +151,12 @@ async fn serve() -> Result<()> {
     if ["OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"].iter().any(|n| std::env::var_os(n).is_some()) {
         tracing::warn!("OIDC_CLIENT_ID / OIDC_CLIENT_SECRET are set but no longer used: /admin signs in with passkeys now");
     }
+    // Fail fast, before touching the catalog or database, on a BASE_URL passkeys cannot use.
+    let ceremony = auth::ceremony::Ceremony::new(&cfg.base_url).context("BASE_URL is not usable for passkeys")?;
     let images_dir = cfg.static_dir.join("images");
     let catalog = Catalog::load(&cfg.catalog_path, &images_dir, !cfg.allow_missing_images)
         .map_err(|e| anyhow::anyhow!("{e:#}"))?;
     let db = Db::open(&cfg.database_path).context("opening database")?;
-    let ceremony = auth::ceremony::Ceremony::new(&cfg.base_url).context("BASE_URL is not usable for passkeys")?;
     let state = AppState {
         catalog: Arc::new(catalog),
         db,
