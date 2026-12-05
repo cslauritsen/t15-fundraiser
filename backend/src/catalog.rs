@@ -4,6 +4,13 @@ use serde::Deserialize;
 use shared::{AnnualFeeInfo, CatalogItem, CatalogResponse, Fulfillment, Support};
 use std::path::Path;
 
+fn key_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(Some)
+}
+
+const ADMINS_REMOVED: &str = "catalog.yaml: `admins` is no longer supported. Admins now sign in with passkeys and are managed at \
+/admin/users. Remove the `admins:` key. To create the first admin, run `t15-fundraiser invite-admin <email>`.";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCatalog {
@@ -16,9 +23,10 @@ struct RawCatalog {
     support: Support,
     fulfillment: RawFulfillment,
     items: Vec<RawItem>,
-    /// Google account emails allowed to sign in at /admin (case-insensitive).
-    #[serde(default)]
-    admins: Vec<String>,
+    /// Recognised only to be rejected with a helpful message (admins moved to the database).
+    /// The wrapper makes `admins:` with no value distinguishable from the key being absent.
+    #[serde(default, deserialize_with = "key_present")]
+    admins: Option<serde::de::IgnoredAny>,
     /// Annual camping fee page; the feature is disabled when absent.
     #[serde(default)]
     annual_fee: Option<RawAnnualFee>,
@@ -131,8 +139,6 @@ impl AnnualFeeConfig {
 pub struct Catalog {
     pub closes_at: DateTime<FixedOffset>,
     view: CatalogResponse,
-    /// Lowercased admin emails from catalog.yaml; not part of the public `view`.
-    admins: Vec<String>,
     pub annual_fee: Option<AnnualFeeConfig>,
 }
 
@@ -148,6 +154,9 @@ impl Catalog {
 
     pub fn parse(yaml: &str, image_exists: impl Fn(&str) -> bool) -> Result<Self> {
         let raw: RawCatalog = serde_yaml::from_str(yaml).context("parsing YAML")?;
+        if raw.admins.is_some() {
+            bail!(ADMINS_REMOVED);
+        }
         let mut problems: Vec<String> = Vec::new();
 
         let closes_at = match DateTime::parse_from_rfc3339(&raw.closes_at) {
@@ -224,7 +233,6 @@ impl Catalog {
         let closes_at = closes_at.expect("checked above");
         Ok(Catalog {
             closes_at,
-            admins: raw.admins.iter().map(|e| e.to_lowercase()).collect(),
             annual_fee,
             view: CatalogResponse {
                 open: true,
@@ -241,11 +249,6 @@ impl Catalog {
 
     pub fn is_open(&self, now: DateTime<Utc>) -> bool {
         now <= self.closes_at
-    }
-
-    /// Whether `email` (compared case-insensitively) is in the catalog's `admins` list.
-    pub fn is_admin(&self, email: &str) -> bool {
-        self.admins.iter().any(|a| a == &email.to_lowercase())
     }
 
     /// The public view, with `open` set for the given time.
@@ -308,18 +311,21 @@ items:
     }
 
     #[test]
-    fn admin_emails_match_case_insensitively() {
-        let with_admins = GOOD.replacen("items:", "admins: [\"Admin@Example.com\"]\nitems:", 1);
-        let c = Catalog::parse(&with_admins, |_| true).unwrap();
-        assert!(c.is_admin("admin@example.com"));
-        assert!(c.is_admin("ADMIN@EXAMPLE.COM"));
-        assert!(!c.is_admin("other@example.com"));
-    }
-
-    #[test]
-    fn defaults_to_no_admins() {
-        let c = Catalog::parse(GOOD, |_| true).unwrap();
-        assert!(!c.is_admin("anyone@example.com"));
+    fn leftover_admins_key_is_rejected_with_instructions() {
+        let want = "catalog.yaml: `admins` is no longer supported. Admins now sign in with passkeys and are managed at \
+/admin/users. Remove the `admins:` key. To create the first admin, run `t15-fundraiser invite-admin <email>`.";
+        for admins in ["admins: [\"a@example.com\"]\n", "admins: []\n", "admins:\n", "admins: ~\n"] {
+            let yaml = GOOD.replacen("items:", &format!("{admins}items:"), 1);
+            assert_eq!(Catalog::parse(&yaml, |_| true).unwrap_err().to_string(), want, "{admins:?}");
+        }
+        // Through `load`, the message is still part of the printed chain.
+        let dir = std::env::temp_dir().join(format!("t15-admins-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.yaml");
+        std::fs::write(&path, GOOD.replacen("items:", "admins:\nitems:", 1)).unwrap();
+        let err = format!("{:#}", Catalog::load(&path, &dir, false).unwrap_err());
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(err.contains(want), "{err}");
     }
 
     const FEE: &str = r#"

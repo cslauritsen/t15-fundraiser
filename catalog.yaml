@@ -152,12 +152,6 @@ support:
     email: support@troop15.org
     phone: 216-555-1234
 
-# Google account email addresses (matched case-insensitively) allowed to sign in at /admin
-# to download the order CSV export.
-admins: 
- - csl4jc@gmail.com
-
-
 # Annual camping fee page (/annual-fee, shared by direct URL). Remove this block to disable it.
 # amount_cents and closes_at are placeholders: set the real fee and cutoff before sharing the link.
 # closes_at is separate from the greenery closes_at above (RFC 3339, explicit offset; EST = -05:00).
