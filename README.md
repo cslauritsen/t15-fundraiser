@@ -85,6 +85,21 @@ Live runs from `docker-compose.live.yml` (project `t15-fundraiser-live`, port 80
     t15-fundraiser export-annual-fees [--year 2026-2027]
                                  annual camping fee payments (one row per scout) as CSV on stdout
     t15-fundraiser check-catalog validate catalog.yaml (incl. the annual_fee block), list items
+    t15-fundraiser invite-admin <email> [--name "Display Name"]
+                                 print a single-use link that lets that person create a passkey
+                                 and become an admin (see "Create the first admin" below)
+
+### Create the first admin
+
+Admins sign in with passkeys and are created from invitation links; the app sends no email.
+To create the first admin (or to get back in when everyone is locked out), run the command
+where the database lives, for example `docker exec <container> t15-fundraiser invite-admin
+you@example.org --name "Your Name"`. It needs only `BASE_URL`, `DATABASE_PATH` and optionally
+`INVITE_TTL_HOURS` (default 72), not the Stripe settings. Open the printed link, create a
+passkey, and save the ten recovery codes shown once on the next page; each works once at
+`/admin/recover`. If the email belongs to a disabled admin, the command re-enables them. The
+full admin setup (inviting others, recovery, local development on `localhost`) is documented
+with the passkey rollout.
 
 ## Admin CSV export (web)
 

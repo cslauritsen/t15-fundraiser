@@ -177,10 +177,14 @@ async fn static_cache_headers(req: Request, next: Next) -> Response {
 }
 
 pub(crate) fn client_key(st: &AppState, req: &Request) -> String {
+    client_key_for(st, req.headers(), req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()))
+}
+
+/// The per-client key for rate limiting, for handlers that do not hold the whole `Request`.
+pub(crate) fn client_key_for(st: &AppState, headers: &header::HeaderMap, peer: Option<std::net::IpAddr>) -> String {
     if st.trust_proxy {
         // The rightmost entry is the one our own proxy appended; earlier ones are client-controlled.
-        if let Some(ip) = req
-            .headers()
+        if let Some(ip) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit(',').next())
@@ -190,10 +194,7 @@ pub(crate) fn client_key(st: &AppState, req: &Request) -> String {
             return ip;
         }
     }
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip().to_string())
-        .unwrap_or_else(|| "unknown".into())
+    peer.map(|ip| ip.to_string()).unwrap_or_else(|| "unknown".into())
 }
 
 async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Response {
