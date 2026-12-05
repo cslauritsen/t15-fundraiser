@@ -210,19 +210,7 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
         );
     }
 
-    sign_in_placeholder()
-}
-
-/// Stands in for the sign-in page until passkey sign-in lands (`auth::sign_in`).
-fn sign_in_placeholder() -> Response {
-    (
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Html(format!(
-            "<!doctype html><title>Admin sign-in</title>{ADMIN_STYLE}\
-             <h1>Admin sign-in</h1><p>Passkey sign-in is being rolled out.</p>"
-        )),
-    )
-        .into_response()
+    auth::sign_in::sign_in_page()
 }
 
 /// Revokes the session behind the cookie (if there is one) and clears the cookie. POST only, so

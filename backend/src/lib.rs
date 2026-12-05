@@ -176,7 +176,7 @@ async fn static_cache_headers(req: Request, next: Next) -> Response {
     resp
 }
 
-fn client_key(st: &AppState, req: &Request) -> String {
+pub(crate) fn client_key(st: &AppState, req: &Request) -> String {
     if st.trust_proxy {
         // The rightmost entry is the one our own proxy appended; earlier ones are client-controlled.
         if let Some(ip) = req
