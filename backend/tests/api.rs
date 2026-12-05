@@ -2059,3 +2059,415 @@ async fn step_up_marks_the_session_verified_only_for_the_signed_in_admin() {
     // The other admin's session is untouched.
     assert_eq!(last_verified(&h, other_email), stale);
 }
+
+// ---- account and users tests ----
+
+const BASE_ORIGIN: &str = "https://fundraiser.test";
+
+/// POST a urlencoded form with `cookie`; returns status and the `Location` header (if any).
+async fn acct_form(h: &Harness, cookie: &str, uri: &str, body: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie);
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    (resp.status(), loc)
+}
+
+async fn acct_json(h: &Harness, cookie: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("cookie", cookie)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn acct_get(h: &Harness, cookie: &str, uri: &str) -> (StatusCode, String) {
+    let req = Request::builder().method(Method::GET).uri(uri).header("cookie", cookie).body(Body::empty()).unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Adds another admin with one dummy passkey and one session; returns (user id, cookie).
+fn add_admin(h: &Harness, email: &str, name: &str, ua: &str) -> (i64, String) {
+    let token = store::new_token();
+    let hash = store::hash_token(&token);
+    let (email, name, ua) = (email.to_string(), name.to_string(), ua.to_string());
+    let now = utc("2026-10-01T12:00:00Z");
+    let id = h
+        .db
+        .call_blocking(move |c| {
+            let wid = uuid::Uuid::new_v4().to_string();
+            let id = store::create_user(c, &wid, &email, &name, now)?;
+            store::add_passkey(c, id, &store::new_token(), "{}", "First key", now)?;
+            store::create_session(c, &hash, id, SignInMethod::Passkey.as_str(), &ua, now)?;
+            Ok(id)
+        })
+        .unwrap();
+    (id, format!("admin_session={token}"))
+}
+
+fn admin_user_id(h: &Harness) -> i64 {
+    h.db.call_blocking(|c| Ok(store::find_user_by_email(c, ADMIN)?.unwrap().id)).unwrap()
+}
+
+fn add_dummy_passkey(h: &Harness, user: i64, cred: &str) -> i64 {
+    let cred = cred.to_string();
+    h.db.call_blocking(move |c| store::add_passkey(c, user, &cred, "{}", "Second key", utc("2026-10-01T12:00:00Z"))).unwrap()
+}
+
+/// Makes every session's last passkey check old, so step-up is required.
+fn make_stale(h: &Harness) {
+    h.db.call_blocking(|c| c.execute("UPDATE admin_sessions SET last_verified_at = '2026-09-01T00:00:00Z'", []).map(|_| ())).unwrap();
+}
+
+fn passkey_ids(h: &Harness, user: i64) -> Vec<i64> {
+    h.db.call_blocking(move |c| Ok(store::list_passkeys(c, user)?.into_iter().map(|p| p.id).collect())).unwrap()
+}
+
+#[tokio::test]
+async fn account_and_users_routes_redirect_when_signed_out() {
+    let h = harness();
+    for uri in ["/admin/account", "/admin/users"] {
+        let (s, headers, _) = admin_get(&h, uri, false).await;
+        assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"), "{uri}");
+    }
+    for uri in [
+        "/admin/account/passkeys/1/rename",
+        "/admin/account/passkeys/1/remove",
+        "/admin/account/sessions/1/revoke",
+        "/admin/account/sessions/revoke-others",
+        "/admin/users/1/disable",
+        "/admin/users/1/enable",
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("nickname=x"))
+            .unwrap();
+        let resp = h.app.clone().oneshot(req).await.unwrap();
+        assert_eq!((resp.status(), resp.headers().get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"), "{uri}");
+    }
+    for uri in ["/admin/account/passkeys/start", "/admin/account/passkeys/finish"] {
+        let (s, _) = send(&h, Method::POST, uri, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::SEE_OTHER, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn account_page_lists_passkeys_sessions_and_links_from_home() {
+    let h = harness();
+    let me = admin_user_id(&h);
+    add_dummy_passkey(&h, me, "AAAAtwo1");
+    add_dummy_passkey(&h, me, "AAAAthr3");
+    // A second session for me, with a hostile user agent.
+    let tok = store::new_token();
+    let hash = store::hash_token(&tok);
+    h.db.call_blocking(move |c| store::create_session(c, &hash, me, "recovery_code", "<script>alert(1)</script>", utc("2026-10-01T12:00:00Z"))).unwrap();
+
+    let (s, html) = acct_get(&h, &admin_cookie(&h), "/admin/account").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("data-passkey-register") && html.contains("/admin/webauthn.js"), "{html}");
+    assert!(html.contains("Second key") && html.contains("/admin/account/passkeys/") && html.contains("data-step-up"), "{html}");
+    assert!(html.contains("This session") && html.contains("Sign out everywhere else"), "{html}");
+    assert!(html.contains("Recovery code"), "{html}");
+    assert!(html.contains("0 unused recovery codes") && html.contains("running low"), "{html}");
+    assert!(!html.contains("<script>alert(1)"), "{html}");
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{html}");
+    assert!(!html.contains(&h.admin_token) && !html.contains(&store::hash_token(&h.admin_token)), "{html}");
+
+    let (_, _, home) = admin_get(&h, "/admin", true).await;
+    assert!(home.contains("href=\"/admin/account\"") && home.contains("href=\"/admin/users\"") && home.contains("Test Admin"), "{home}");
+}
+
+#[tokio::test]
+async fn notices_only_render_whitelisted_codes() {
+    let h = harness();
+    let c = admin_cookie(&h);
+    let (_, html) = acct_get(&h, &c, "/admin/account?notice=%3Cscript%3Ealert(1)%3C/script%3E").await;
+    assert!(!html.contains("alert(1)"), "{html}");
+    let (_, html) = acct_get(&h, &c, "/admin/account?notice=recovered").await;
+    assert!(html.contains("Add a new passkey now") && html.contains("0 recovery codes"), "{html}");
+    let (_, html) = acct_get(&h, &c, "/admin/users?notice=x%22%3E").await;
+    assert!(!html.contains("x&quot;") && !html.contains("x\">"), "{html}");
+    let (_, html) = acct_get(&h, &c, "/admin/users?notice=self-disable").await;
+    assert!(html.contains("cannot disable yourself"), "{html}");
+}
+
+#[tokio::test]
+async fn passkey_rename_and_remove_are_scoped_to_the_signed_in_admin() {
+    let h = harness();
+    let me = admin_user_id(&h);
+    let mine = add_dummy_passkey(&h, me, "AAAAtwo1");
+    add_dummy_passkey(&h, me, "AAAAthr3");
+    let (other, other_cookie) = add_admin(&h, "b@example.com", "Bee", "x");
+    let theirs = passkey_ids(&h, other)[0];
+    let c = admin_cookie(&h);
+
+    let (s, loc) = acct_form(&h, &c, &format!("/admin/account/passkeys/{theirs}/rename"), "nickname=Hijacked", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/account?notice=passkey-missing"));
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/account/passkeys/{theirs}/remove"), "", None).await;
+    assert_eq!(loc, "/admin/account?notice=passkey-missing");
+    assert_eq!(passkey_ids(&h, other), vec![theirs]);
+    let (_, html) = acct_get(&h, &other_cookie, "/admin/account").await;
+    assert!(html.contains("First key") && !html.contains("Hijacked"), "{html}");
+
+    // Own passkey: rename trims; blank becomes the default.
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/account/passkeys/{mine}/rename"), "nickname=%20Laptop%20", None).await;
+    assert_eq!(loc, "/admin/account?notice=passkey-renamed");
+    let (_, html) = acct_get(&h, &c, "/admin/account").await;
+    assert!(html.contains("value=\"Laptop\""), "{html}");
+    acct_form(&h, &c, &format!("/admin/account/passkeys/{mine}/rename"), "nickname=%20%20", None).await;
+    let (_, html) = acct_get(&h, &c, "/admin/account").await;
+    assert!(html.contains("value=\"Passkey\""), "{html}");
+}
+
+#[tokio::test]
+async fn the_last_passkey_cannot_be_removed_even_when_removals_race() {
+    let h = harness();
+    let me = admin_user_id(&h);
+    let a = add_dummy_passkey(&h, me, "AAAAcrda");
+    let b = add_dummy_passkey(&h, me, "AAAAcrdb");
+    let c = admin_cookie(&h);
+    let (ua, ub) = (format!("/admin/account/passkeys/{a}/remove"), format!("/admin/account/passkeys/{b}/remove"));
+    let (r1, r2) = tokio::join!(acct_form(&h, &c, &ua, "", None), acct_form(&h, &c, &ub, "", None));
+    let mut locs = vec![r1.1, r2.1];
+    locs.sort();
+    assert_eq!(locs, ["/admin/account?notice=last-passkey", "/admin/account?notice=passkey-removed"]);
+    assert_eq!(passkey_ids(&h, me).len(), 1);
+    let remaining = passkey_ids(&h, me)[0];
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/account/passkeys/{remaining}/remove"), "", None).await;
+    assert_eq!(loc, "/admin/account?notice=last-passkey");
+    assert_eq!(passkey_ids(&h, me).len(), 1);
+    // And the page offers no remove button for it.
+    let (_, html) = acct_get(&h, &c, "/admin/account").await;
+    assert!(!html.contains("/remove\""), "{html}");
+}
+
+#[tokio::test]
+async fn sessions_can_only_be_revoked_by_their_owner_and_not_the_current_one() {
+    let h = harness();
+    let me = admin_user_id(&h);
+    let (other, other_cookie) = add_admin(&h, "b@example.com", "Bee", "x");
+    let c = admin_cookie(&h);
+    let their_session = h.db.call_blocking(move |c| Ok(store::list_sessions(c, other)?[0].id)).unwrap();
+    let my_session = h.db.call_blocking(move |c| Ok(store::list_sessions(c, me)?[0].id)).unwrap();
+
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/account/sessions/{their_session}/revoke"), "", None).await;
+    assert_eq!(loc, "/admin/account?notice=session-missing");
+    assert_eq!(acct_get(&h, &other_cookie, "/admin/account").await.0, StatusCode::OK);
+
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/account/sessions/{my_session}/revoke"), "", None).await;
+    assert_eq!(loc, "/admin/account?notice=session-current");
+    assert_eq!(acct_get(&h, &c, "/admin/account").await.0, StatusCode::OK);
+
+    // Two more sessions of mine: revoke one by id, the rest with "everywhere else".
+    let mut extra = vec![];
+    for _ in 0..2 {
+        let tok = store::new_token();
+        let hash = store::hash_token(&tok);
+        let id = h.db.call_blocking(move |c| store::create_session(c, &hash, me, "passkey", "x", utc("2026-10-01T12:00:00Z"))).unwrap();
+        extra.push((id, format!("admin_session={tok}")));
+    }
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/account/sessions/{}/revoke", extra[0].0), "", None).await;
+    assert_eq!(loc, "/admin/account?notice=session-revoked");
+    assert_eq!(acct_get(&h, &extra[0].1, "/admin/account").await.0, StatusCode::SEE_OTHER);
+    assert_eq!(acct_get(&h, &extra[1].1, "/admin/account").await.0, StatusCode::OK);
+    let (_, loc) = acct_form(&h, &c, "/admin/account/sessions/revoke-others", "", None).await;
+    assert_eq!(loc, "/admin/account?notice=sessions-revoked");
+    assert_eq!(acct_get(&h, &extra[1].1, "/admin/account").await.0, StatusCode::SEE_OTHER);
+    assert_eq!(acct_get(&h, &c, "/admin/account").await.0, StatusCode::OK);
+    // Another admin's session survives "everywhere else".
+    assert_eq!(acct_get(&h, &other_cookie, "/admin/account").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn step_up_is_required_for_sensitive_account_and_user_actions() {
+    let h = harness();
+    let me = admin_user_id(&h);
+    let spare = add_dummy_passkey(&h, me, "AAAAtwo1");
+    add_dummy_passkey(&h, me, "AAAAthr3");
+    let (other, _) = add_admin(&h, "b@example.com", "Bee", "x");
+    let c = admin_cookie(&h);
+    make_stale(&h);
+
+    let (s, body) = acct_json(&h, &c, "/admin/account/passkeys/start", json!({})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    let (s, _) = acct_form(&h, &c, &format!("/admin/account/passkeys/{spare}/remove"), "", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(passkey_ids(&h, me).len(), 2);
+    let (s, _) = acct_form(&h, &c, &format!("/admin/users/{other}/disable"), "", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(h.db.call_blocking(move |c| Ok(store::find_user(c, other)?.unwrap().disabled_at)).unwrap().is_none());
+    let (s, _) = acct_form(&h, &c, &format!("/admin/users/{other}/enable"), "", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Rename does not need a fresh check.
+    let (s, loc) = acct_form(&h, &c, &format!("/admin/account/passkeys/{spare}/rename"), "nickname=ok", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/account?notice=passkey-renamed"));
+
+    // Fresh again: all allowed.
+    h.db.call_blocking(|c| c.execute("UPDATE admin_sessions SET last_verified_at = '2026-10-01T12:00:00Z'", []).map(|_| ())).unwrap();
+    let (s, body) = acct_json(&h, &c, "/admin/account/passkeys/start", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body["challenge_id"].is_string() && body["options"]["publicKey"]["challenge"].is_string(), "{body}");
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/account/passkeys/{spare}/remove"), "", None).await;
+    assert_eq!(loc, "/admin/account?notice=passkey-removed");
+    let (s, loc) = acct_form(&h, &c, &format!("/admin/users/{other}/disable"), "", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/users?notice=user-disabled"));
+}
+
+#[tokio::test]
+async fn disabling_revokes_sessions_and_enabling_restores_access_and_self_is_refused() {
+    let h = harness();
+    let me = admin_user_id(&h);
+    let (other, other_cookie) = add_admin(&h, "b@example.com", "Bee", "x");
+    let c = admin_cookie(&h);
+
+    let (_, html) = acct_get(&h, &c, "/admin/users").await;
+    assert!(html.contains("b@example.com") && html.contains(&format!("/admin/users/{other}/disable")), "{html}");
+    assert!(!html.contains(&format!("/admin/users/{me}/disable")), "{html}");
+    assert!(html.contains("replaces their passkeys and recovery codes"), "{html}");
+
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/users/{me}/disable"), "", None).await;
+    assert_eq!(loc, "/admin/users?notice=self-disable");
+    assert_eq!(acct_get(&h, &c, "/admin/account").await.0, StatusCode::OK);
+
+    assert_eq!(acct_get(&h, &other_cookie, "/admin/account").await.0, StatusCode::OK);
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/users/{other}/disable"), "", None).await;
+    assert_eq!(loc, "/admin/users?notice=user-disabled");
+    assert_eq!(acct_get(&h, &other_cookie, "/admin/account").await.0, StatusCode::SEE_OTHER);
+    let (_, html) = acct_get(&h, &c, "/admin/users").await;
+    assert!(html.contains("Disabled") && html.contains("Re-enable"), "{html}");
+    // Disabling twice is reported, not an error.
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/users/{other}/disable"), "", None).await;
+    assert_eq!(loc, "/admin/users?notice=user-missing");
+
+    let (_, loc) = acct_form(&h, &c, &format!("/admin/users/{other}/enable"), "", None).await;
+    assert_eq!(loc, "/admin/users?notice=user-enabled");
+    // Their sessions were revoked when they were disabled, so re-enabling does not revive them.
+    assert_eq!(acct_get(&h, &other_cookie, "/admin/account").await.0, StatusCode::SEE_OTHER);
+    let (_, loc) = acct_form(&h, &c, "/admin/users/9999/disable", "", None).await;
+    assert_eq!(loc, "/admin/users?notice=user-missing");
+}
+
+#[tokio::test]
+async fn users_page_escapes_names_and_shows_invitations_without_secrets() {
+    let h = harness();
+    add_admin(&h, "evil@example.com", "<img src=x onerror=alert(1)>", "x");
+    let now = utc("2026-10-01T12:00:00Z");
+    h.db.call_blocking(move |c| {
+        c.execute(
+            "INSERT INTO admin_invitations (token_hash, email, display_name, created_by, created_at, expires_at)
+             VALUES ('secrethash-123', 'new@example.com', '<b>New</b>', ?1, ?2, ?3)",
+            rusqlite::params![ADMIN, db::ts(now), db::ts(now + chrono::Duration::hours(72))],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let (s, html) = acct_get(&h, &admin_cookie(&h), "/admin/users").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!html.contains("<img src=x") && html.contains("&lt;img src=x onerror=alert(1)&gt;"), "{html}");
+    assert!(html.contains("new@example.com") && html.contains("Pending") && html.contains("/revoke"), "{html}");
+    assert!(html.contains("action=\"/admin/users/invite\"") && html.contains("name=\"email\"") && html.contains("name=\"display_name\""), "{html}");
+    assert!(!html.contains("secrethash-123"), "{html}");
+}
+
+#[tokio::test]
+async fn account_and_user_posts_refuse_foreign_origins() {
+    let h = harness();
+    let me = admin_user_id(&h);
+    let spare = add_dummy_passkey(&h, me, "AAAAtwo1");
+    let (other, _) = add_admin(&h, "b@example.com", "Bee", "x");
+    let c = admin_cookie(&h);
+    for uri in [
+        format!("/admin/account/passkeys/{spare}/rename"),
+        format!("/admin/account/passkeys/{spare}/remove"),
+        "/admin/account/sessions/revoke-others".to_string(),
+        "/admin/account/sessions/99/revoke".to_string(),
+        format!("/admin/users/{other}/disable"),
+        format!("/admin/users/{other}/enable"),
+    ] {
+        let (s, _) = acct_form(&h, &c, &uri, "nickname=x", Some("https://evil.example")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{uri}");
+    }
+    for uri in ["/admin/account/passkeys/start", "/admin/account/passkeys/finish"] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("origin", "https://evil.example")
+            .header("cookie", &c)
+            .body(Body::from(json!({"challenge_id": "x", "response": {}}).to_string()))
+            .unwrap();
+        assert_eq!(h.app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+    assert_eq!(passkey_ids(&h, me).len(), 1);
+    // The right origin is accepted.
+    let (s, _) = acct_form(&h, &c, &format!("/admin/account/passkeys/{spare}/rename"), "nickname=x", Some(BASE_ORIGIN)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn add_passkey_ceremony_end_to_end_with_a_software_authenticator() {
+    use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
+    use webauthn_rs::prelude::{CreationChallengeResponse, Url};
+
+    let h = harness();
+    let me = admin_user_id(&h);
+    let c = admin_cookie(&h);
+    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+
+    let (s, started) = acct_json(&h, &c, "/admin/account/passkeys/start", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{started}");
+    let challenge_id = started["challenge_id"].as_str().unwrap().to_string();
+    // The software authenticator cannot store resident keys, so ask it for a plain one (as in
+    // auth/ceremony.rs); a browser honours the `required` that the ceremony unit test checks.
+    assert_eq!(started["options"]["publicKey"]["authenticatorSelection"]["residentKey"], "required");
+    let mut options = started["options"].clone();
+    options["publicKey"]["authenticatorSelection"] = json!({"requireResidentKey": false, "userVerification": "required"});
+    let options: CreationChallengeResponse = serde_json::from_value(options).unwrap();
+    let reg = authenticator.do_registration(Url::parse(BASE_ORIGIN).unwrap(), options).unwrap();
+    let response = serde_json::to_value(&reg).unwrap();
+
+    // A challenge belongs to the admin it was minted for, and taking it burns it.
+    let (_, other_cookie) = add_admin(&h, "b@example.com", "Bee", "x");
+    let (s, _) = acct_json(&h, &other_cookie, "/admin/account/passkeys/finish", json!({"challenge_id": challenge_id, "response": response})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = acct_json(&h, &c, "/admin/account/passkeys/finish", json!({"challenge_id": challenge_id, "response": response})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (_, started) = acct_json(&h, &c, "/admin/account/passkeys/start", json!({})).await;
+    let challenge_id = started["challenge_id"].as_str().unwrap().to_string();
+    let mut options = started["options"].clone();
+    options["publicKey"]["authenticatorSelection"] = json!({"requireResidentKey": false, "userVerification": "required"});
+    let reg = authenticator.do_registration(Url::parse(BASE_ORIGIN).unwrap(), serde_json::from_value(options).unwrap()).unwrap();
+    let body = json!({"challenge_id": challenge_id, "response": serde_json::to_value(&reg).unwrap(), "nickname": "  Soft key  "});
+    let (s, done) = acct_json(&h, &c, "/admin/account/passkeys/finish", body.clone()).await;
+    assert_eq!((s, done["redirect"].as_str()), (StatusCode::OK, Some("/admin/account?notice=passkey-added")), "{done}");
+    let rows = h.db.call_blocking(move |c| store::list_passkeys(c, me)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].nickname, "Soft key");
+
+    // Replaying the same finish fails (single-use challenge).
+    let (s, _) = acct_json(&h, &c, "/admin/account/passkeys/finish", body).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // The same authenticator is now excluded from new registrations.
+    let (_, started) = acct_json(&h, &c, "/admin/account/passkeys/start", json!({})).await;
+    assert_eq!(started["options"]["publicKey"]["excludeCredentials"][0]["id"], rows[0].credential_id, "{started}");
+}

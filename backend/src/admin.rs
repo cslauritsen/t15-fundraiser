@@ -169,7 +169,7 @@ pub(crate) fn private_page(title: &str, body: &str) -> Response {
 }
 
 async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -> Response {
-    if let Some(AdminSession { email, .. }) = session {
+    if let Some(AdminSession { email, display_name, .. }) = session {
         let fees = match &st.catalog.annual_fee {
             None => String::new(),
             Some(cfg) => {
@@ -186,7 +186,8 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
         return private_page(
             "Admin",
             &format!(
-                "<p>Signed in as {}.</p>\
+                "<p>Signed in as {} ({}).</p>\
+                 <p><a href=\"/admin/account\">Passkeys &amp; sessions</a> | <a href=\"/admin/users\">Admins</a></p>\
                  <p><a href=\"/admin/orders\">View orders report</a></p>\
                  <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>\
                  {fees}\
@@ -194,6 +195,7 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
                  {matching}\
                  <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\">Log out</button></form>",
                 html_escape(&email),
+                html_escape(&display_name),
                 tt = if st.trooptrack.is_some() {
                     "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>\
                      <p><a href=\"/admin/members\">Members (active or inactive)</a></p>"
@@ -412,7 +414,7 @@ impl YearQuery {
 }
 
 /// `paid_at` (UTC) as a date in the troop's local offset: the one `closes_at` is written in.
-fn local_date(paid_at: &str, offset: FixedOffset) -> String {
+pub(crate) fn local_date(paid_at: &str, offset: FixedOffset) -> String {
     match DateTime::parse_from_rfc3339(paid_at) {
         Ok(t) => {
             let t = t.with_timezone(&offset);

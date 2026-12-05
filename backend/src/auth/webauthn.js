@@ -41,7 +41,10 @@
     var data = null;
     try { data = await resp.json(); } catch (e) { /* not JSON */ }
     if (!resp.ok) {
-      throw new Error((data && data.error) || "Something went wrong. Please try again.");
+      var err = new Error((data && data.error) || "Something went wrong. Please try again.");
+      // The server wants a fresh passkey check first (see account.rs `step_up_required_json`).
+      err.stepUp = !!(data && data.step_up);
+      throw err;
     }
     return data || {};
   }
@@ -99,7 +102,15 @@
       var submit = form.querySelector("[type=submit]");
       if (submit) submit.disabled = true;
       try {
-        var started = await post(form.dataset.startUrl, {});
+        var started;
+        try {
+          started = await post(form.dataset.startUrl, {});
+        } catch (e) {
+          if (!e.stepUp) throw e;
+          // Last passkey check is stale: confirm it's the same person, then ask again.
+          await getAssertion("/admin/verify/start", "/admin/verify/finish");
+          started = await post(form.dataset.startUrl, {});
+        }
         var publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(started.options.publicKey);
         var credential = await navigator.credentials.create({ publicKey: publicKey });
         if (!credential) throw new Error("No passkey was created.");

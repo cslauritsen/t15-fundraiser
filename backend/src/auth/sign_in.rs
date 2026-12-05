@@ -57,7 +57,6 @@ pub(crate) fn sign_in_page() -> Response {
 /// What other handlers answer when `session::require_recent_verification` is false: a page
 /// asking the admin to confirm with their passkey. The form runs the step-up ceremony (so the
 /// session is fresh) and then lands on `/admin`, from where the admin repeats the action.
-#[allow(dead_code)] // called by the invite and account handlers, which land from other branches
 pub(crate) fn step_up_required_response() -> Response {
     let mut resp = private_page(
         "Confirm it's you",
