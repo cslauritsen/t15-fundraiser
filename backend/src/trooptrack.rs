@@ -214,15 +214,6 @@ pub fn parse_event_list(v: &Value) -> Vec<ListedEvent> {
         .collect()
 }
 
-/// Text that may be sent as a string or a number ("40.0" or 40.0).
-fn text_field(v: &Value, key: &str) -> Option<String> {
-    match v.get(key)? {
-        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
 /// The event (list fields, overridden by any the details carry) and its invitees.
 ///
 /// Read field by field rather than through the client's typed `EventDetailsResponse`: TroopTrack
@@ -236,7 +227,6 @@ pub fn parse_event_details(listed: &ListedEvent, v: &Value) -> (TtEvent, Vec<TtA
         event_type: str_field(d, &["event_type"]).unwrap_or_else(|| listed.event_type.clone()),
         activity_at: str_field(d, &["activity_at"]).or_else(|| listed.activity_at.clone()),
         end_at: str_field(d, &["end_at"]).or_else(|| listed.end_at.clone()),
-        youth_fee: text_field(d, "dues"),
     };
     let attendance = list(v, &["invitees"])
         .iter()
@@ -335,19 +325,14 @@ mod tests {
         assert_eq!(ev.title, "Fall Campout at Beaumont");
         assert_eq!(ev.event_type, "Campout");
         assert_eq!(ev.activity_at.as_deref(), Some("2026-09-18T18:00:00.000-04:00"));
-        assert_eq!(ev.youth_fee.as_deref(), Some("40.0"));
         assert_eq!(att.iter().map(|a| (a.tt_user_id, a.attended)).collect::<Vec<_>>(), vec![(7, true), (8, false), (9, false), (10, true)]);
-
-        // A numeric fee is kept as text.
-        let (ev, _) = parse_event_details(&list[0], &json!({"event": {"dues": 40}}));
-        assert_eq!(ev.youth_fee.as_deref(), Some("40"));
     }
 
     #[test]
     fn unparseable_details_keep_the_list_fields() {
         let listed = ListedEvent { id: 5, title: "T".into(), event_type: "Campout".into(), activity_at: None, end_at: None };
         let (ev, att) = parse_event_details(&listed, &json!({"raw": "<html>"}));
-        assert_eq!((ev.title.as_str(), ev.youth_fee), ("T", None));
+        assert_eq!(ev.title, "T");
         assert!(att.is_empty());
     }
 }

@@ -65,6 +65,10 @@ fn check_catalog() -> Result<()> {
             if let Some(n) = &f.note {
                 println!("  note: {n}");
             }
+            match f.campout_rate_cents {
+                Some(c) => println!("  campout rate for scouts without the fee: {} per campout", shared::format_cents(c)),
+                None => println!("  campout rate: not set (campout_rate_cents)"),
+            }
         }
     }
     Ok(())

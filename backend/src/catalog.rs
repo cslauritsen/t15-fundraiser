@@ -33,6 +33,8 @@ struct RawAnnualFee {
     max_scouts: u32,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    campout_rate_cents: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +74,8 @@ pub struct AnnualFeeConfig {
     pub closes_at: DateTime<FixedOffset>,
     pub max_scouts: u32,
     pub note: Option<String>,
+    /// What a scout who didn't pay the annual fee is billed per campout attended; optional.
+    pub campout_rate_cents: Option<i64>,
 }
 
 impl AnnualFeeConfig {
@@ -102,6 +106,9 @@ impl AnnualFeeConfig {
         if !(1..=MAX_FEE_SCOUTS).contains(&raw.max_scouts) {
             problems.push(format!("annual_fee.max_scouts must be 1-{MAX_FEE_SCOUTS}"));
         }
+        if raw.campout_rate_cents.is_some_and(|c| c <= 0) {
+            problems.push("annual_fee.campout_rate_cents must be > 0 when set".into());
+        }
         let closes_at = DateTime::parse_from_rfc3339(&raw.closes_at)
             .map_err(|e| {
                 problems.push(format!("annual_fee.closes_at {:?} is not RFC 3339 with an offset: {e}", raw.closes_at))
@@ -114,6 +121,7 @@ impl AnnualFeeConfig {
             closes_at: closes_at.expect("checked above"),
             max_scouts: raw.max_scouts,
             note,
+            campout_rate_cents: raw.campout_rate_cents,
         })
     }
 }
@@ -333,6 +341,11 @@ annual_fee:
         let c = Catalog::parse(&format!("{GOOD}{FEE}"), |_| true).unwrap();
         let f = c.annual_fee.clone().unwrap();
         assert_eq!((f.scouting_year.as_str(), f.amount_cents, f.max_scouts), ("2026-2027", 5000, 8));
+        assert_eq!(f.campout_rate_cents, None);
+        let with_rate = format!("{GOOD}{}", FEE.replace("max_scouts: 8", "max_scouts: 8\n  campout_rate_cents: 4000"));
+        assert_eq!(Catalog::parse(&with_rate, |_| true).unwrap().annual_fee.unwrap().campout_rate_cents, Some(4000));
+        let bad_rate = format!("{GOOD}{}", FEE.replace("max_scouts: 8", "max_scouts: 8\n  campout_rate_cents: 0"));
+        assert!(format!("{:#}", Catalog::parse(&bad_rate, |_| true).unwrap_err()).contains("campout_rate_cents"));
         assert_eq!(f.note.as_deref(), Some("Covers campouts."));
         let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         // Greenery is closed by November, fees are still open.

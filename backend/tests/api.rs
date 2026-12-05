@@ -1295,8 +1295,10 @@ async fn trooptrack_sync_stores_campout_attendance() {
     assert!(html.contains("Event types in that date range: Campout, Meeting."), "{html}");
     assert!(html.contains("1 members couldn't be classified"), "{html}");
     assert!(html.contains("<td>Doe</td><td>Sam</td>"), "{html}");
-    assert!(html.contains("<td>Fall Campout</td>"), "{html}");
+    assert!(html.contains("<td>Fall Campout</td><td>Campout</td><td class=\"n\">1</td>"), "{html}");
     assert!(!html.contains("PLC"), "{html}");
+    assert!(!html.contains("No one is marked as attending"), "{html}");
+    assert!(html.contains("No campout rate set"), "{html}");
     assert!(html.contains("by admin@example.com"), "{html}");
     // The form keeps the username but never echoes the password.
     assert!(html.contains("value=\"treasurer\""), "{html}");
@@ -1304,7 +1306,6 @@ async fn trooptrack_sync_stores_campout_attendance() {
 
     let events = h.db.call(|c| db::list_tt_events(c)).await.unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].event.youth_fee.as_deref(), Some("40.0"));
     assert_eq!((events[0].youth_attended, events[0].adults_attended, events[0].unknown_attended), (1, 1, 0));
 
     // Syncing again is idempotent.
