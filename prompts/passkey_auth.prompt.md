@@ -469,10 +469,10 @@ the plan.
 - **Invitation status codes.** An unusable invitation page answers `410 Gone` with the generic
   text; `start` and `finish` answer 410 with a JSON message.
 - **Recovery rate limit.** Once an email has 5 failures in 15 minutes, further attempts are
-  refused without being recorded, so the window ends 15 minutes after the fifth failure rather
-  than sliding. A successful sign-in does not clear earlier failures. The per-address limiter is
-  one shared `auth_limiter` (10 per minute) across login, verify-less recovery and invitation
-  endpoints; the step-up endpoints need a session and are not limited.
+  refused without being recorded, so recovery resumes when the oldest of those failures is 15
+  minutes old. A successful sign-in does not clear earlier failures. The per-address limiter is
+  one shared `auth_limiter` (10 per minute) across login start/finish, recovery and the
+  invitation start/finish endpoints; the step-up endpoints need a session and are not limited.
 - **V7 includes `admin_recovery_failures`** (with the index) in the same migration as the other
   tables, and cleanup of old failures, expired challenges and invitations older than 30 days runs
   whenever a challenge is created.
