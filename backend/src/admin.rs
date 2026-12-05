@@ -17,6 +17,10 @@
 //!   GET /admin/members         -> TroopTrack members with campout attendance and the local
 //!                                 active flag; filter by youth/adult and active, sort.
 //!   POST /admin/members        -> mark a member active or inactive.
+//!   GET /admin/invoices        -> youth who attended campouts in a scouting year (`?year=`)
+//!                                 without a paid, linked annual fee, with invoice numbers.
+//!   POST /admin/invoices       -> record an invoice number for checked campouts, or clear one.
+//!   GET /admin/invoices.csv    -> the same report as CSV.
 //!   GET /admin/scout-matching  -> link each annual fee row (`?year=`) to a TroopTrack member.
 //!   POST /admin/scout-matching -> one matching action (`action=`): link exact names, suggest
 //!                                 likely matches, accept/reject a suggestion, link, unlink.
@@ -151,6 +155,8 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/annual-fees.csv", get(annual_fees_csv))
         .route("/admin/trooptrack", get(trooptrack_page).post(trooptrack_sync))
         .route("/admin/members", get(members_page).post(members_action))
+        .route("/admin/invoices", get(invoices_page).post(invoices_action))
+        .route("/admin/invoices.csv", get(invoices_csv))
         .route("/admin/scout-matching", get(matching_page).post(matching_action))
 }
 
@@ -252,7 +258,8 @@ async fn admin_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Respon
                     ""
                 },
                 matching = if st.catalog.annual_fee.is_some() {
-                    "<p><a href=\"/admin/scout-matching\">Match annual fee payments to TroopTrack scouts</a></p>"
+                    "<p><a href=\"/admin/scout-matching\">Match annual fee payments to TroopTrack scouts</a></p>\
+                     <p><a href=\"/admin/invoices\">Campout invoices for scouts who didn't pay the annual fee</a></p>"
                 } else {
                     ""
                 },
@@ -1516,5 +1523,343 @@ fn members_html(members: &[db::MemberRow], (kind, status, sort): (&str, &str, &s
     }
     h += "</table></div>";
     h += "<p><a href=\"/admin/trooptrack\">TroopTrack sync</a> · <a href=\"/admin\">Back to admin</a></p>";
+    h
+}
+
+// ---- Campout invoices ------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct InvoicesQuery {
+    year: Option<String>,
+    /// due (default): scouts with a campout not yet invoiced; all: everyone billable.
+    show: Option<String>,
+    notice: Option<String>,
+}
+
+/// Longest invoice number accepted.
+const MAX_INVOICE_NUMBER: usize = 40;
+
+fn invoices_url(year: &str, show: &str, notice: Option<&str>) -> String {
+    let mut u = format!("/admin/invoices?year={}&show={show}", query_escape(year));
+    if let Some(n) = notice {
+        u += &format!("&notice={}", query_escape(n));
+    }
+    u
+}
+
+fn invoices_notice(code: &str) -> Option<(bool, String)> {
+    let (kind, n) = code.split_once(':').unwrap_or((code, ""));
+    let n: usize = n.parse().unwrap_or(0);
+    Some(match kind {
+        "recorded" => (false, format!("Recorded the invoice number for {n} campouts.")),
+        "cleared" => (false, "Cleared the invoice number.".to_string()),
+        "bad-number" => (true, format!("Enter an invoice number of 1-{MAX_INVOICE_NUMBER} characters.")),
+        "none-selected" => (true, "Check at least one campout to record the invoice for.".to_string()),
+        "not-found" => (true, "That invoice number was already gone; the page has been refreshed.".to_string()),
+        _ => return None,
+    })
+}
+
+/// The campout rate for `year`: the configured one, if `year` is the configured scouting year.
+fn campout_rate(st: &AppState, year: &str) -> Option<i64> {
+    st.catalog.annual_fee.as_ref().filter(|c| c.scouting_year == year).and_then(|c| c.campout_rate_cents)
+}
+
+async fn load_invoices(st: &AppState, year: &str) -> Result<Option<(Vec<db::BillableCampout>, i64, Vec<String>)>, anyhow::Error> {
+    let Some((start, end)) = trooptrack::scouting_year_range(year) else {
+        return Ok(None);
+    };
+    let (y, s, e) = (year.to_string(), start.to_string(), end.to_string());
+    let r = st
+        .db
+        .call(move |c| Ok((db::billable_campouts(c, &y, &s, &e)?, db::unlinked_paid_fee_count(c, &y)?, db::annual_fee_years(c)?)))
+        .await?;
+    Ok(Some(r))
+}
+
+async fn invoices_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<InvoicesQuery>) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    let year = match q.year.map(|y| y.trim().to_string()).filter(|y| !y.is_empty()) {
+        Some(y) => y,
+        None => default_fee_year(&st).await,
+    };
+    let show = if q.show.as_deref() == Some("all") { "all" } else { "due" };
+    let (rows, unlinked, years) = match load_invoices(&st, &year).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return page(
+                axum::http::StatusCode::BAD_REQUEST,
+                "The scouting year should start with its first year, like 2026-2027.",
+            )
+        }
+        Err(e) => {
+            tracing::error!("admin: loading campout invoices failed: {e:#}");
+            return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load the invoice report.");
+        }
+    };
+    tracing::info!(email, year, rows = rows.len(), "admin viewed campout invoices");
+    let offset = st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset());
+    let notice = q.notice.as_deref().and_then(invoices_notice);
+    private_page(
+        "Campout invoices",
+        &invoices_html(&year, &years, show, &rows, unlinked, campout_rate(&st, &year), notice, offset),
+    )
+}
+
+async fn invoices_action(
+    State(st): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Form(form): Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    if foreign_origin(&st, &headers) {
+        tracing::warn!(email, "invoice action rejected: foreign origin");
+        return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
+    }
+    let field = |k: &str| form.get(k).map(|v| v.trim()).unwrap_or("");
+    let year = field("year").to_string();
+    let show = if field("show") == "all" { "all" } else { "due" };
+    let back = |notice: &str| Redirect::to(&invoices_url(&year, show, Some(notice))).into_response();
+    let Ok(user) = field("tt_user_id").parse::<i64>() else {
+        return page(axum::http::StatusCode::BAD_REQUEST, "Unknown action.");
+    };
+    let now = db::ts((st.now)());
+    let failed = |e: anyhow::Error| {
+        tracing::error!(email, "invoice action failed: {e:#}");
+        page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not save that change.")
+    };
+    match field("action") {
+        "record" => {
+            let number = field("invoice_number").to_string();
+            if number.is_empty() || number.chars().count() > MAX_INVOICE_NUMBER || number.chars().any(char::is_control) {
+                return back("bad-number");
+            }
+            let events: Vec<i64> = form
+                .iter()
+                .filter(|(_, v)| !v.is_empty())
+                .filter_map(|(k, _)| k.strip_prefix("ev_")?.parse().ok())
+                .collect();
+            if events.is_empty() {
+                return back("none-selected");
+            }
+            let (rate, by) = (campout_rate(&st, &year), email.clone());
+            let n = number.clone();
+            match st.db.call(move |c| db::record_campout_invoice(c, user, &events, &n, rate, &by, &now)).await {
+                Ok(count) => {
+                    tracing::info!(email, tt_user_id = user, invoice = number, campouts = count, "campout invoice recorded");
+                    back(&format!("recorded:{count}"))
+                }
+                Err(e) => failed(e),
+            }
+        }
+        "clear" => {
+            let Ok(event) = field("event_id").parse::<i64>() else {
+                return page(axum::http::StatusCode::BAD_REQUEST, "Unknown action.");
+            };
+            match st.db.call(move |c| db::clear_campout_invoice(c, user, event)).await {
+                Ok(true) => {
+                    tracing::info!(email, tt_user_id = user, tt_event_id = event, "campout invoice cleared");
+                    back("cleared")
+                }
+                Ok(false) => back("not-found"),
+                Err(e) => failed(e),
+            }
+        }
+        _ => page(axum::http::StatusCode::BAD_REQUEST, "Unknown action."),
+    }
+}
+
+async fn invoices_csv(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<InvoicesQuery>) -> Response {
+    let Some(email) = current_admin(&st, &jar) else {
+        return Redirect::to("/admin").into_response();
+    };
+    let year = match q.year.map(|y| y.trim().to_string()).filter(|y| !y.is_empty()) {
+        Some(y) => y,
+        None => default_fee_year(&st).await,
+    };
+    let rows = match load_invoices(&st, &year).await {
+        Ok(Some((rows, _, _))) => rows,
+        Ok(None) => return page(axum::http::StatusCode::BAD_REQUEST, "Unknown scouting year."),
+        Err(e) => {
+            tracing::error!("admin export: loading campout invoices failed: {e:#}");
+            return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load the invoice report.");
+        }
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    if let Err(e) = export::write_campout_invoices_csv(&rows, campout_rate(&st, &year), &mut buf) {
+        tracing::error!("admin export: writing campout invoices CSV failed: {e:#}");
+        return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not build CSV.");
+    }
+    tracing::info!(email, year, row_count = rows.len(), "admin exported campout invoices CSV");
+    let label: String = year.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"campout-invoices-{label}.csv\"")),
+            (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        buf,
+    )
+        .into_response()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoices_html(
+    year: &str,
+    years: &[String],
+    show: &str,
+    rows: &[db::BillableCampout],
+    unlinked: i64,
+    rate: Option<i64>,
+    notice: Option<(bool, String)>,
+    offset: FixedOffset,
+) -> String {
+    let esc = |s: &str| html_escape(s);
+    let money = |c: Option<i64>| c.map(shared::format_cents).unwrap_or_default();
+    let mut h = format!("<h1>Campout invoices {}</h1>", esc(year));
+    if years.len() > 1 {
+        let links: Vec<String> = years
+            .iter()
+            .map(|y| if y == year { format!("<strong>{}</strong>", esc(y)) } else { format!("<a href=\"{}\">{}</a>", invoices_url(y, show, None), esc(y)) })
+            .collect();
+        h += &format!("<p>Scouting years: {}</p>", links.join(" · "));
+    }
+    if let Some((is_error, msg)) = notice {
+        h += &format!("<p{}>{}</p>", if is_error { " class=\"alert\"" } else { "" }, esc(&msg));
+    }
+    h += "<p>Youth members who attended a synced campout this scouting year (August 1 to July 31) and \
+          have no paid annual fee linked to them. Record the invoice number once you've sent the invoice.</p>";
+    if unlinked > 0 {
+        h += &format!(
+            "<p class=\"alert\">{unlinked} paid annual fee payments for {} aren't linked to a TroopTrack scout yet, so \
+             those scouts may show up here as unpaid. <a href=\"{}\">Link them first</a>.</p>",
+            esc(year),
+            matching_url(year, None)
+        );
+    }
+    match rate {
+        Some(c) => h += &format!("<p>Rate: {} per campout (<code>campout_rate_cents</code> in catalog.yaml).</p>", shared::format_cents(c)),
+        None => {
+            h += "<p class=\"alert\">No campout rate for this year: set <code>campout_rate_cents</code> in the \
+                  <code>annual_fee</code> block of catalog.yaml. Amounts are left blank.</p>"
+        }
+    }
+
+    // Group by scout (rows come sorted by scout).
+    let mut scouts: Vec<Vec<&db::BillableCampout>> = Vec::new();
+    for r in rows {
+        match scouts.last_mut() {
+            Some(g) if g[0].scout.tt_user_id == r.scout.tt_user_id => g.push(r),
+            _ => scouts.push(vec![r]),
+        }
+    }
+    let open = rows.iter().filter(|r| r.invoice.is_none()).count();
+    let due_scouts = scouts.iter().filter(|g| g.iter().any(|r| r.invoice.is_none())).count();
+    h += &format!(
+        "<table><tr><th>Scouts who camped without the annual fee</th><td class=\"n\">{}</td></tr>\
+         <tr><th>Campouts attended</th><td class=\"n\">{}</td></tr>\
+         <tr><th>Not yet invoiced</th><td class=\"n\">{open} campouts, {due_scouts} scouts</td></tr>{}</table>",
+        scouts.len(),
+        rows.len(),
+        rate.map(|c| format!("<tr><th>Amount not yet invoiced</th><td class=\"n\">{}</td></tr>", shared::format_cents(c * open as i64)))
+            .unwrap_or_default(),
+    );
+    h += &format!(
+        "<p>{} · <a href=\"/admin/invoices.csv?year={}\">Download CSV</a></p>",
+        if show == "all" {
+            format!("Showing everyone. <a href=\"{}\">Show only scouts with campouts to invoice</a>", invoices_url(year, "due", None))
+        } else {
+            format!("Showing scouts with campouts to invoice. <a href=\"{}\">Show everyone</a>", invoices_url(year, "all", None))
+        },
+        query_escape(year),
+    );
+
+    let shown: Vec<&Vec<&db::BillableCampout>> =
+        scouts.iter().filter(|g| show == "all" || g.iter().any(|r| r.invoice.is_none())).collect();
+    if shown.is_empty() {
+        h += if rows.is_empty() {
+            "<p>No one to bill. If that's unexpected, <a href=\"/admin/trooptrack\">sync from TroopTrack</a>.</p>"
+        } else {
+            "<p>Every campout has an invoice number.</p>"
+        };
+    } else {
+        let hidden = |name: &str, value: &str| format!("<input type=\"hidden\" name=\"{name}\" value=\"{}\">", esc(value));
+        h += "<div class=\"scroll\"><table><tr><th>Scout</th><th>Date</th><th>Campout</th><th>Amount</th><th>Invoice</th></tr>";
+        for g in shown {
+            let s = &g[0];
+            let uid = s.scout.tt_user_id;
+            let mut labels = Vec::new();
+            if !s.active {
+                labels.push("inactive");
+            }
+            if s.fee_in_review {
+                labels.push("annual fee needs review");
+            }
+            let labels = if labels.is_empty() { String::new() } else { format!("<br><small>({})</small>", labels.join(", ")) };
+            let record_form = if g.iter().any(|r| r.invoice.is_none()) {
+                format!(
+                    "<form id=\"inv-{uid}\" method=\"post\" action=\"/admin/invoices\">{}{}{}{}\
+                     <input name=\"invoice_number\" required maxlength=\"{MAX_INVOICE_NUMBER}\" size=\"10\" placeholder=\"Invoice #\"> \
+                     <button type=\"submit\">Record for checked</button></form>",
+                    hidden("action", "record"),
+                    hidden("year", year),
+                    hidden("show", show),
+                    hidden("tt_user_id", &uid.to_string()),
+                )
+            } else {
+                String::new()
+            };
+            for (i, r) in g.iter().enumerate() {
+                let scout_cell = if i == 0 {
+                    format!(
+                        "<td rowspan=\"{}\"><strong>{} {}</strong>{labels}{record_form}</td>",
+                        g.len(),
+                        esc(&s.scout.first_name),
+                        esc(&s.scout.last_name)
+                    )
+                } else {
+                    String::new()
+                };
+                let (amount, invoice) = match &r.invoice {
+                    Some(inv) => (
+                        money(inv.amount_cents.or(rate)),
+                        format!(
+                            "<span title=\"recorded by {} on {}\">{}</span> \
+                             <form method=\"post\" action=\"/admin/invoices\" style=\"display:inline\">{}{}{}{}{}\
+                             <button type=\"submit\">Clear</button></form>",
+                            esc(&inv.recorded_by),
+                            local_date(&inv.recorded_at, offset),
+                            esc(&inv.invoice_number),
+                            hidden("action", "clear"),
+                            hidden("year", year),
+                            hidden("show", show),
+                            hidden("tt_user_id", &uid.to_string()),
+                            hidden("event_id", &r.tt_event_id.to_string()),
+                        ),
+                    ),
+                    None => (
+                        money(rate),
+                        format!(
+                            "<label><input type=\"checkbox\" form=\"inv-{uid}\" name=\"ev_{}\" value=\"1\" checked> not invoiced</label>",
+                            r.tt_event_id
+                        ),
+                    ),
+                };
+                h += &format!(
+                    "<tr>{scout_cell}<td>{}</td><td>{}</td><td class=\"n\">{amount}</td><td>{invoice}</td></tr>",
+                    r.activity_at.as_deref().map(|t| local_date(t, offset)).unwrap_or_default(),
+                    esc(&r.title),
+                );
+            }
+        }
+        h += "</table></div>";
+    }
+    h += "<p><a href=\"/admin/members\">Members</a> · <a href=\"/admin/trooptrack\">TroopTrack sync</a> · \
+          <a href=\"/admin\">Back to admin</a></p>";
     h
 }

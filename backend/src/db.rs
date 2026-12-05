@@ -143,6 +143,22 @@ ALTER TABLE tt_users ADD COLUMN active_set_at TEXT;
 ALTER TABLE tt_events DROP COLUMN youth_fee;
 ";
 
+/// Version 6: invoice numbers for campouts billed to scouts who didn't pay the annual fee, one
+/// per scout per campout (one invoice may cover several campouts). `amount_cents` is the
+/// configured rate when the invoice was recorded.
+const SCHEMA_V6: &str = "
+CREATE TABLE campout_invoices (
+    tt_event_id     INTEGER NOT NULL REFERENCES tt_events(tt_event_id) ON DELETE CASCADE,
+    tt_user_id      INTEGER NOT NULL,
+    invoice_number  TEXT NOT NULL,
+    amount_cents    INTEGER,
+    recorded_by     TEXT NOT NULL,
+    recorded_at     TEXT NOT NULL,
+    PRIMARY KEY (tt_event_id, tt_user_id)
+);
+CREATE INDEX campout_invoices_number ON campout_invoices(invoice_number);
+";
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -159,6 +175,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 5 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V5} PRAGMA user_version = 5; COMMIT;"))?;
+    }
+    if version < 6 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
     }
     Ok(())
 }
@@ -810,6 +829,120 @@ pub fn inactive_member_ids(conn: &Connection) -> rusqlite::Result<std::collectio
 }
 
 // ---------------------------------------------------------------------------------------------
+// Campout invoices: youth who camped without a paid annual fee
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CampoutInvoice {
+    pub invoice_number: String,
+    pub amount_cents: Option<i64>,
+    pub recorded_by: String,
+    pub recorded_at: String,
+}
+
+/// One campout a youth member attended, in a year they have no paid annual fee linked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BillableCampout {
+    pub scout: TtUser,
+    pub active: bool,
+    /// A fee row for the year is linked to this scout but needs review (not counted as paid).
+    pub fee_in_review: bool,
+    pub tt_event_id: i64,
+    pub title: String,
+    pub activity_at: Option<String>,
+    pub invoice: Option<CampoutInvoice>,
+}
+
+/// Synced campouts dated `start_on`..=`end_on` (YYYY-MM-DD, by the event's own date) that a
+/// youth member attended, for scouts with no *paid* annual fee row of `year` linked to them. By
+/// scout name, then date.
+pub fn billable_campouts(conn: &Connection, year: &str, start_on: &str, end_on: &str) -> rusqlite::Result<Vec<BillableCampout>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.tt_user_id, u.first_name, u.last_name, u.member_kind, u.active,
+                EXISTS(SELECT 1 FROM scout_links l JOIN annual_fees f ON f.id = l.annual_fee_id
+                       WHERE l.tt_user_id = u.tt_user_id AND f.scouting_year = ?1 AND f.status = 'needs_review'),
+                e.tt_event_id, e.title, e.activity_at,
+                i.invoice_number, i.amount_cents, i.recorded_by, i.recorded_at
+         FROM tt_attendance a
+         JOIN tt_users u ON u.tt_user_id = a.tt_user_id AND u.member_kind = 'youth'
+         JOIN tt_events e ON e.tt_event_id = a.tt_event_id
+         LEFT JOIN campout_invoices i ON i.tt_event_id = a.tt_event_id AND i.tt_user_id = a.tt_user_id
+         WHERE a.attended = 1
+           AND substr(e.activity_at, 1, 10) BETWEEN ?2 AND ?3
+           AND NOT EXISTS(SELECT 1 FROM scout_links l JOIN annual_fees f ON f.id = l.annual_fee_id
+                          WHERE l.tt_user_id = u.tt_user_id AND f.scouting_year = ?1 AND f.status = 'paid')
+         ORDER BY u.last_name COLLATE NOCASE, u.first_name COLLATE NOCASE, u.tt_user_id, e.activity_at, e.tt_event_id",
+    )?;
+    stmt.query_map(params![year, start_on, end_on], |r| {
+        let invoice = match r.get::<_, Option<String>>(9)? {
+            Some(invoice_number) => Some(CampoutInvoice {
+                invoice_number,
+                amount_cents: r.get(10)?,
+                recorded_by: r.get(11)?,
+                recorded_at: r.get(12)?,
+            }),
+            None => None,
+        };
+        Ok(BillableCampout {
+            scout: row_to_user(r, 0)?,
+            active: r.get(4)?,
+            fee_in_review: r.get(5)?,
+            tt_event_id: r.get(6)?,
+            title: r.get(7)?,
+            activity_at: r.get(8)?,
+            invoice,
+        })
+    })?
+    .collect()
+}
+
+/// Record `invoice_number` for each of `event_ids` the scout attended (others are skipped),
+/// replacing any number recorded before. Returns how many were recorded.
+pub fn record_campout_invoice(
+    conn: &mut Connection,
+    tt_user_id: i64,
+    event_ids: &[i64],
+    invoice_number: &str,
+    amount_cents: Option<i64>,
+    by: &str,
+    now: &str,
+) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let mut n = 0;
+    for id in event_ids {
+        n += tx.execute(
+            "INSERT INTO campout_invoices (tt_event_id, tt_user_id, invoice_number, amount_cents, recorded_by, recorded_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE EXISTS(SELECT 1 FROM tt_attendance WHERE tt_event_id = ?1 AND tt_user_id = ?2 AND attended = 1)
+             ON CONFLICT (tt_event_id, tt_user_id) DO UPDATE SET invoice_number = excluded.invoice_number,
+                 amount_cents = excluded.amount_cents, recorded_by = excluded.recorded_by, recorded_at = excluded.recorded_at",
+            params![id, tt_user_id, invoice_number, amount_cents, by, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// Remove a recorded invoice number (e.g. entered by mistake). False if there was none.
+pub fn clear_campout_invoice(conn: &Connection, tt_user_id: i64, tt_event_id: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM campout_invoices WHERE tt_event_id = ?1 AND tt_user_id = ?2",
+        params![tt_event_id, tt_user_id],
+    )? == 1)
+}
+
+/// Paid annual fee rows of `year` not yet linked to a TroopTrack member. Until they are, the
+/// scouts they paid for show up as unpaid in the invoice report.
+pub fn unlinked_paid_fee_count(conn: &Connection, year: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM annual_fees f WHERE f.scouting_year = ?1 AND f.status = 'paid'
+           AND NOT EXISTS(SELECT 1 FROM scout_links l WHERE l.annual_fee_id = f.id)",
+        [year],
+        |r| r.get(0),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
 // Matching fee rows to TroopTrack members
 // ---------------------------------------------------------------------------------------------
 
@@ -1015,7 +1148,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         assert_eq!(annual_fee_years(&conn).unwrap(), Vec::<String>::new());
         // Idempotent.
         migrate(&conn).unwrap();
@@ -1036,7 +1169,7 @@ mod tests {
         migrate(&conn).unwrap();
 
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         let o = get_order(&conn, "o1").unwrap().unwrap();
         assert_eq!((o.status, o.total_cents, o.lines.len()), (OrderStatus::Paid, 3500, 1));
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
@@ -1265,7 +1398,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         let cols: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('tt_events')")
             .unwrap()
@@ -1292,5 +1425,97 @@ mod tests {
         let users = vec![TtUser { tt_user_id: 7, first_name: "Alex".into(), last_name: "Smith".into(), kind: MemberKind::Youth }];
         store_tt_snapshot(&mut conn, &TtSnapshot { users, ..Default::default() }, &run).unwrap();
         assert_eq!(list_tt_events(&conn).unwrap()[0].youth_attended, 1);
+    }
+
+    #[test]
+    fn billable_campouts_are_unpaid_youth_who_attended_in_range() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let user = |id: i64, first: &str, kind| TtUser { tt_user_id: id, first_name: first.into(), last_name: "Smith".into(), kind };
+        let event = |id: i64, at: &str| TtEvent {
+            tt_event_id: id,
+            title: format!("Campout {id}"),
+            event_type: "Campout".into(),
+            activity_at: Some(at.into()),
+            end_at: None,
+        };
+        let att = |e: i64, u: i64, attended: bool| TtAttendance { tt_event_id: e, tt_user_id: u, name: String::new(), rsvp_status: None, attended };
+        let run = TtSyncRun {
+            synced_by: "t@x".into(),
+            synced_at: "now".into(),
+            start_on: "2025-08-01".into(),
+            end_on: "2027-07-31".into(),
+            event_types: "Campout".into(),
+            users: 0,
+            events: 0,
+            attendees: 0,
+        };
+        let snap = TtSnapshot {
+            users: vec![
+                user(1, "Amy", MemberKind::Youth),  // unpaid: billable
+                user(2, "Ben", MemberKind::Youth),  // paid and linked: not billable
+                user(3, "Cal", MemberKind::Youth),  // fee linked but needs review: billable, flagged
+                user(4, "Dad", MemberKind::Adult),  // adult: never billable
+            ],
+            events: vec![
+                event(10, "2026-09-18T18:00:00.000-04:00"),
+                event(11, "2026-10-16T18:00:00.000-04:00"),
+                event(12, "2026-07-31T18:00:00.000-04:00"), // previous scouting year
+            ],
+            attendance: vec![
+                att(10, 1, true),
+                att(11, 1, true),
+                att(12, 1, true),
+                att(10, 2, true),
+                att(11, 3, true),
+                att(10, 3, false), // RSVP'd, didn't come
+                att(10, 4, true),
+            ],
+        };
+        store_tt_snapshot(&mut conn, &snap, &run).unwrap();
+        let fee = |payment: &str, first: &str, status| AnnualFeeRow {
+            payment_id: payment.into(),
+            line_no: 0,
+            status,
+            review_reason: None,
+            scouting_year: "2026-2027".into(),
+            scout_first_name: first.into(),
+            scout_last_name: "Smith".into(),
+            amount_cents: 5000,
+            payer_name: "P".into(),
+            payer_email: "p@x".into(),
+            stripe_session_id: format!("cs_{payment}"),
+            stripe_payment_intent_id: None,
+            paid_at: "2026-09-01T00:00:00Z".into(),
+        };
+        insert_fee_payment(&mut conn, None, &[fee("af_b", "Ben", FeeStatus::Paid)], "now").unwrap();
+        insert_fee_payment(&mut conn, None, &[fee("af_c", "Cal", FeeStatus::NeedsReview)], "now").unwrap();
+        insert_fee_payment(&mut conn, None, &[fee("af_x", "Unlinked", FeeStatus::Paid)], "now").unwrap();
+        let id_of = |c: &Connection, first: &str| -> i64 {
+            c.query_row("SELECT id FROM annual_fees WHERE scout_first_name = ?1", [first], |r| r.get(0)).unwrap()
+        };
+        let (ben, cal) = (id_of(&conn, "Ben"), id_of(&conn, "Cal"));
+        assert!(link_manual(&conn, ben, 2, "t@x", "now").unwrap());
+        assert!(link_manual(&conn, cal, 3, "t@x", "now").unwrap());
+        assert_eq!(unlinked_paid_fee_count(&conn, "2026-2027").unwrap(), 1);
+
+        let rows = billable_campouts(&conn, "2026-2027", "2026-08-01", "2027-07-31").unwrap();
+        let got: Vec<(&str, i64, bool)> = rows.iter().map(|r| (r.scout.first_name.as_str(), r.tt_event_id, r.fee_in_review)).collect();
+        assert_eq!(got, [("Amy", 10, false), ("Amy", 11, false), ("Cal", 11, true)]);
+
+        // One invoice for both of Amy's campouts; a campout she didn't attend is skipped.
+        assert_eq!(record_campout_invoice(&mut conn, 1, &[10, 11, 99], "INV-7", Some(4000), "t@x", "now").unwrap(), 2);
+        assert_eq!(record_campout_invoice(&mut conn, 3, &[10], "INV-8", None, "t@x", "now").unwrap(), 0); // Cal didn't attend 10
+        let rows = billable_campouts(&conn, "2026-2027", "2026-08-01", "2027-07-31").unwrap();
+        assert_eq!(rows[0].invoice.as_ref().map(|i| (i.invoice_number.as_str(), i.amount_cents)), Some(("INV-7", Some(4000))));
+        // Re-recording replaces the number; clearing removes it.
+        record_campout_invoice(&mut conn, 1, &[11], "INV-9", Some(4000), "t@x", "later").unwrap();
+        assert!(clear_campout_invoice(&conn, 1, 10).unwrap());
+        assert!(!clear_campout_invoice(&conn, 1, 10).unwrap());
+        let rows = billable_campouts(&conn, "2026-2027", "2026-08-01", "2027-07-31").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.invoice.as_ref().map(|i| i.invoice_number.as_str())).collect::<Vec<_>>(),
+            [None, Some("INV-9"), None]
+        );
     }
 }

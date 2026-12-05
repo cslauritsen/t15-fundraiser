@@ -175,6 +175,22 @@ such field): members start active, the treasurer marks the ones who have faded a
 and a sync never changes it. It is for sorting and filtering and doesn't block anything; the
 scout matching page labels inactive members in its list.
 
+## Campout invoices
+
+`/admin/invoices?year=…` is the billing report: every youth member who attended a synced campout
+in that scouting year (August 1 to July 31, by the campout's date) and has no *paid* annual fee
+row of that year linked to them (see Scout matching below; a linked fee that needs review
+doesn't count as paid, and is labelled). It warns while paid fee rows are still unlinked,
+because those scouts would wrongly show up as unpaid. Inactive members are included and
+labelled; attendance alone decides billing.
+
+Amounts use `campout_rate_cents` from the `annual_fee` block in catalog.yaml (only for the
+configured scouting year). After sending an invoice, type its number next to the scout, check
+the campouts it covers (all are checked) and record it; one invoice can cover several campouts.
+Each scout-campout keeps its invoice number, who recorded it, when, and the amount at the time.
+A wrong number can be cleared. The report shows scouts with campouts still to invoice by default
+(`show=all` for everyone); `/admin/invoices.csv?year=…` downloads one row per scout per campout.
+
 ## Scout matching
 
 Parents type scout names on the annual fee form ("Bobby Smith"); TroopTrack has the real roster

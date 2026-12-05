@@ -152,6 +152,152 @@ async fn members_page_filters_and_toggles_the_active_flag() {
     assert!(html.contains("Showing 1."), "{html}");
 }
 
+// ---- Campout invoices -------------------------------------------------------------------------
+
+/// Youth Robert (7), Alex (8), Katie (9) and adult Pat (10); fees paid for "Bobby Smith" and
+/// "Alex Jones"; campouts 101 (Sep) and 102 (Oct) this year and 100 last year.
+async fn invoice_harness() -> Harness {
+    let catalog = CATALOG.replace("max_scouts: 3", "max_scouts: 3\n  campout_rate_cents: 4000");
+    let h = harness_with(&catalog);
+    let user = |id: i64, first: &str, last: &str, kind| db::TtUser { tt_user_id: id, first_name: first.into(), last_name: last.into(), kind };
+    let event = |id: i64, title: &str, at: &str| db::TtEvent {
+        tt_event_id: id,
+        title: title.into(),
+        event_type: "Campout".into(),
+        activity_at: Some(at.into()),
+        end_at: None,
+    };
+    let att = |e: i64, u: i64, attended: bool| db::TtAttendance { tt_event_id: e, tt_user_id: u, name: String::new(), rsvp_status: None, attended };
+    let snap = db::TtSnapshot {
+        users: vec![
+            user(7, "Robert", "Smith", db::MemberKind::Youth),
+            user(8, "Alex", "Jones", db::MemberKind::Youth),
+            user(9, "Katie", "Brown", db::MemberKind::Youth),
+            user(10, "Pat", "Smith", db::MemberKind::Adult),
+        ],
+        events: vec![
+            event(100, "Last Year Campout", "2026-06-12T18:00:00.000-04:00"),
+            event(101, "Fall Campout", "2026-09-18T18:00:00.000-04:00"),
+            event(102, "Klondike", "2026-10-16T18:00:00.000-04:00"),
+        ],
+        attendance: vec![
+            att(100, 9, true),
+            att(101, 7, true),
+            att(101, 8, true),
+            att(101, 9, true),
+            att(101, 10, true),
+            att(102, 9, true),
+            att(102, 7, false),
+        ],
+    };
+    let run = db::TtSyncRun {
+        synced_by: ADMIN.into(),
+        synced_at: "2026-10-20T00:00:00Z".into(),
+        start_on: "2026-08-01".into(),
+        end_on: "2027-07-31".into(),
+        event_types: "Campout".into(),
+        users: 4,
+        events: 3,
+        attendees: 6,
+    };
+    h.db.call(move |c| db::store_tt_snapshot(c, &snap, &run)).await.unwrap();
+    pay_fee(&h, &[("Bobby", "Smith"), ("Alex", "Jones")], None).await;
+    h
+}
+
+async fn invoices_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/invoices")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(format!("year=2026-2027&{form}"))).unwrap()).await.unwrap();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    (resp.status(), loc)
+}
+
+#[tokio::test]
+async fn invoice_report_lists_unpaid_campers_and_tracks_invoice_numbers() {
+    let h = invoice_harness().await;
+    let (s, headers, _) = admin_get(&h, "/admin/invoices", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+    let (_, _, admin) = admin_get(&h, "/admin", true).await;
+    assert!(admin.contains("href=\"/admin/invoices\""), "{admin}");
+
+    // Nothing linked yet: both payers' scouts look unpaid, and the page says so.
+    let (_, headers, html) = admin_get(&h, "/admin/invoices", true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("2 paid annual fee payments for 2026-2027 aren't linked"), "{html}");
+    assert!(html.contains("Rate: $40.00 per campout"), "{html}");
+    assert!(html.contains("<strong>Alex Jones</strong>"), "{html}");
+
+    // Linking a paid fee takes that scout off the report: Alex (exact name), then Robert.
+    match_post(&h, "action=auto").await; // Alex Jones (exact)
+    let (_, _, html) = admin_get(&h, "/admin/invoices", true).await;
+    assert!(html.contains("1 paid annual fee payments"), "{html}");
+    assert!(!html.contains("<strong>Alex Jones</strong>"), "{html}");
+    let bobby = fee_id(&h, "Bobby").await;
+    match_post(&h, &format!("action=link&fee_id={bobby}&tt_user_id=7")).await;
+    let (_, _, html) = admin_get(&h, "/admin/invoices", true).await;
+    assert!(!html.contains("aren't linked"), "{html}");
+    assert!(!html.contains("Robert Smith") && !html.contains("Pat Smith"), "{html}");
+    // Katie: two campouts this year (not last year's), $80 not yet invoiced.
+    assert!(html.contains("<strong>Katie Brown</strong>"), "{html}");
+    assert!(html.contains("<td>Fall Campout</td>") && html.contains("<td>Klondike</td>"), "{html}");
+    assert!(!html.contains("Last Year Campout"), "{html}");
+    assert!(html.contains("<td class=\"n\">2 campouts, 1 scouts</td>"), "{html}");
+    assert!(html.contains("<td class=\"n\">$80.00</td>"), "{html}");
+    assert!(html.contains("name=\"ev_101\"") && html.contains("name=\"ev_102\""), "{html}");
+
+    // Record one invoice for both campouts.
+    let (s, loc) = invoices_post(&h, "show=due&action=record&tt_user_id=9&invoice_number=INV-1001&ev_101=1&ev_102=1", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/invoices?year=2026-2027&show=due&notice=recorded%3A2"));
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Recorded the invoice number for 2 campouts."), "{html}");
+    assert!(html.contains("Every campout has an invoice number."), "{html}");
+    let (_, _, html) = admin_get(&h, "/admin/invoices?show=all", true).await;
+    assert_eq!(html.matches(">INV-1001</span>").count(), 2, "{html}");
+    assert!(html.contains("<td class=\"n\">0 campouts, 0 scouts</td>"), "{html}");
+
+    // CSV.
+    let (s, headers, csv) = admin_get(&h, "/admin/invoices.csv?year=2026-2027", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers.get("content-disposition").unwrap(), "attachment; filename=\"campout-invoices-2026-2027.csv\"");
+    assert!(csv.contains("Brown,Katie,9,yes,2026-09-18,Fall Campout,$40.00,INV-1001,"), "{csv}");
+
+    // Clear one; it's due again.
+    let (_, loc) = invoices_post(&h, "show=all&action=clear&tt_user_id=9&event_id=102", None).await;
+    assert!(loc.ends_with("notice=cleared"), "{loc}");
+    let (_, _, html) = admin_get(&h, "/admin/invoices", true).await;
+    assert!(html.contains("<td class=\"n\">1 campouts, 1 scouts</td>"), "{html}");
+    let (_, loc) = invoices_post(&h, "action=clear&tt_user_id=9&event_id=102", None).await;
+    assert!(loc.ends_with("notice=not-found"), "{loc}");
+
+    // Validation and refusals.
+    let (_, loc) = invoices_post(&h, "action=record&tt_user_id=9&invoice_number=&ev_102=1", None).await;
+    assert!(loc.ends_with("notice=bad-number"), "{loc}");
+    let long = "x".repeat(41);
+    let (_, loc) = invoices_post(&h, &format!("action=record&tt_user_id=9&invoice_number={long}&ev_102=1"), None).await;
+    assert!(loc.ends_with("notice=bad-number"), "{loc}");
+    let (_, loc) = invoices_post(&h, "action=record&tt_user_id=9&invoice_number=INV-2", None).await;
+    assert!(loc.ends_with("notice=none-selected"), "{loc}");
+    // A campout the scout didn't attend isn't recorded.
+    let (_, loc) = invoices_post(&h, "action=record&tt_user_id=7&invoice_number=INV-3&ev_102=1", None).await;
+    assert!(loc.ends_with("notice=recorded%3A0"), "{loc}");
+    assert_eq!(invoices_post(&h, "action=explode&tt_user_id=9", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invoices_post(&h, "action=record&tt_user_id=9&invoice_number=X&ev_102=1", Some("https://evil.example")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (s, _, _) = admin_get(&h, "/admin/invoices?year=next", true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, _, html) = admin_get(&h, "/admin/invoices?notice=%3Cscript%3E", true).await;
+    assert!(!html.contains("<script>"), "{html}");
+}
+
 fn harness() -> Harness {
     harness_with(CATALOG)
 }

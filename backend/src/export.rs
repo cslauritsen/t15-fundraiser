@@ -1,4 +1,4 @@
-use crate::db::{AnnualFeeRow, OrderRow};
+use crate::db::{AnnualFeeRow, BillableCampout, OrderRow};
 use anyhow::Result;
 use shared::format_cents;
 use std::collections::BTreeSet;
@@ -99,6 +99,43 @@ pub fn write_annual_fees_csv(rows: &[AnnualFeeRow], mut w: impl Write) -> Result
             &r.payment_id,
             r.stripe_payment_intent_id.as_deref().unwrap_or(""),
             r.review_reason.as_deref().unwrap_or(""),
+        ])?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// One row per scout per campout from the invoice report (`db::billable_campouts`).
+/// `rate_cents` fills `amount` for campouts not yet invoiced; invoiced ones show what was
+/// recorded with the invoice.
+pub fn write_campout_invoices_csv(rows: &[BillableCampout], rate_cents: Option<i64>, mut w: impl Write) -> Result<()> {
+    w.write_all(b"\xEF\xBB\xBF")?;
+    let mut out = csv::Writer::from_writer(w);
+    out.write_record([
+        "scout_last_name",
+        "scout_first_name",
+        "trooptrack_user_id",
+        "active",
+        "campout_date",
+        "campout",
+        "amount",
+        "invoice_number",
+        "invoice_recorded_at",
+        "fee_needs_review",
+    ])?;
+    for r in rows {
+        let amount = r.invoice.as_ref().and_then(|i| i.amount_cents).or(rate_cents).map(format_cents).unwrap_or_default();
+        out.write_record([
+            r.scout.last_name.as_str(),
+            &r.scout.first_name,
+            &r.scout.tt_user_id.to_string(),
+            if r.active { "yes" } else { "no" },
+            r.activity_at.as_deref().and_then(|a| a.get(..10)).unwrap_or(""),
+            &r.title,
+            &amount,
+            r.invoice.as_ref().map(|i| i.invoice_number.as_str()).unwrap_or(""),
+            r.invoice.as_ref().map(|i| i.recorded_at.as_str()).unwrap_or(""),
+            if r.fee_in_review { "yes" } else { "no" },
         ])?;
     }
     out.flush()?;
