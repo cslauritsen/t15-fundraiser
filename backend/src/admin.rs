@@ -194,8 +194,8 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
                  {tt}\
                  {matching}\
                  <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\">Log out</button></form>",
-                html_escape(&display_name),
                 html_escape(&email),
+                html_escape(&display_name),
                 tt = if st.trooptrack.is_some() {
                     "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>\
                      <p><a href=\"/admin/members\">Members (active or inactive)</a></p>"
