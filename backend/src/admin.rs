@@ -39,86 +39,8 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use chrono::{DateTime, Datelike, FixedOffset};
-use openidconnect::{
-    ClientId, ClientSecret, EmptyAdditionalProviderMetadata, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl,
-    JsonWebKeySetUrl, RedirectUrl,
-    core::{CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreResponseType, CoreSubjectIdentifierType},
-};
 use secrecy::SecretString;
 use serde::Deserialize;
-
-// The OIDC client below no longer signs anyone in; it stays only until the OIDC removal phase
-// deletes it together with `AppState::admin_oidc`.
-const GOOGLE_ISSUER: &str = "https://accounts.google.com";
-
-/// The concrete client type produced by `CoreClient::from_provider_metadata`: auth and issuer
-/// endpoints are always present after discovery, while token/userinfo endpoints are checked at
-/// request time (`EndpointMaybeSet`) since the trait bounds don't otherwise let us name this type.
-#[allow(dead_code)]
-type GoogleClient = CoreClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointMaybeSet, EndpointMaybeSet>;
-
-/// Discovered Google OIDC settings, built once at startup. A fresh `CoreClient` is constructed
-/// from these (cheaply, no network I/O) for each request that needs one.
-#[allow(dead_code)]
-pub struct AdminOidc {
-    provider_metadata: CoreProviderMetadata,
-    client_id: ClientId,
-    client_secret: ClientSecret,
-    redirect_uri: RedirectUrl,
-    http_client: openidconnect::reqwest::Client,
-}
-
-impl AdminOidc {
-    /// Fetches Google's OIDC discovery document. `base_url` is the site's public base URL
-    /// (e.g. `https://troop15.org`); the callback is registered at `{base_url}/admin/callback`.
-    pub async fn discover(client_id: String, client_secret: String, base_url: &str) -> anyhow::Result<Self> {
-        let http_client = openidconnect::reqwest::ClientBuilder::new()
-            .redirect(openidconnect::reqwest::redirect::Policy::none())
-            .build()?;
-        let provider_metadata =
-            CoreProviderMetadata::discover_async(IssuerUrl::new(GOOGLE_ISSUER.to_string())?, &http_client).await?;
-        Ok(AdminOidc {
-            provider_metadata,
-            client_id: ClientId::new(client_id),
-            client_secret: ClientSecret::new(client_secret),
-            redirect_uri: RedirectUrl::new(format!("{base_url}/admin/callback"))?,
-            http_client,
-        })
-    }
-
-    /// Builds a client without contacting Google. For tests only: the resulting client can't
-    /// complete a real login (its endpoints are dummy URLs), but it lets `AppState` be built
-    /// without network access.
-    pub fn dummy_for_tests(base_url: &str) -> Self {
-        let provider_metadata = CoreProviderMetadata::new(
-            IssuerUrl::new(GOOGLE_ISSUER.to_string()).unwrap(),
-            openidconnect::AuthUrl::new(format!("{GOOGLE_ISSUER}/o/oauth2/v2/auth")).unwrap(),
-            JsonWebKeySetUrl::new(format!("{GOOGLE_ISSUER}/oauth2/v3/certs")).unwrap(),
-            vec![openidconnect::ResponseTypes::new(vec![CoreResponseType::Code])],
-            vec![CoreSubjectIdentifierType::Public],
-            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
-            EmptyAdditionalProviderMetadata {},
-        )
-        .set_token_endpoint(Some(openidconnect::TokenUrl::new(format!("{GOOGLE_ISSUER}/token")).unwrap()));
-        AdminOidc {
-            provider_metadata,
-            client_id: ClientId::new("test-client-id".into()),
-            client_secret: ClientSecret::new("test-client-secret".into()),
-            redirect_uri: RedirectUrl::new(format!("{base_url}/admin/callback")).unwrap(),
-            http_client: openidconnect::reqwest::Client::new(),
-        }
-    }
-
-    #[allow(dead_code)]
-    fn client(&self) -> GoogleClient {
-        CoreClient::from_provider_metadata(
-            self.provider_metadata.clone(),
-            self.client_id.clone(),
-            Some(self.client_secret.clone()),
-        )
-        .set_redirect_uri(self.redirect_uri.clone())
-    }
-}
 
 pub fn routes() -> Router<AppState> {
     Router::new()

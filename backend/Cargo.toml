@@ -18,14 +18,13 @@ trooptrack-api-client = { path = "../vendor/trooptrack-api-client" }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
-axum-extra = { version = "0.12.6", features = ["cookie-private"] }
+axum-extra = { version = "0.12.6", features = ["cookie"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 csv = "1"
 dotenvy = "0.15"
 hex = "0.4"
 getrandom = "0.3"
 hmac = "0.12"
-openidconnect = "4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 secrecy = "0.10"

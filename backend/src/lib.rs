@@ -13,14 +13,12 @@ pub mod trooptrack;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use admin::AdminOidc;
-use axum_extra::extract::cookie::Key;
 use catalog::Catalog;
 use chrono::{DateTime, Utc};
 use db::{Db, PaidOutcome, ts};
@@ -58,9 +56,6 @@ pub struct AppState {
     pub limiter: Arc<RateLimiter>,
     pub now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     pub trust_proxy: bool,
-    pub admin_oidc: Arc<AdminOidc>,
-    /// Encrypts the `/admin` session and login-flow cookies.
-    pub cookie_key: Key,
     /// WebAuthn relying party built from `BASE_URL`.
     pub ceremony: Arc<auth::ceremony::Ceremony>,
     /// How long an admin invitation link stays valid (`INVITE_TTL_HOURS`).
@@ -69,12 +64,6 @@ pub struct AppState {
     pub auth_limiter: Arc<RateLimiter>,
     /// TroopTrack sync settings; `None` hides the sync (no `TT_PARTNER_TOKEN`).
     pub trooptrack: Option<Arc<trooptrack::TtConfig>>,
-}
-
-impl FromRef<AppState> for Key {
-    fn from_ref(state: &AppState) -> Self {
-        state.cookie_key.clone()
-    }
 }
 
 /// Where static files live; `None` in tests.

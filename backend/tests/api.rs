@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex, atomic::{AtomicI64, Ordering}};
 use std::time::Duration;
 use t15_fundraiser::{
     AppState,
-    admin::AdminOidc,
     auth::{ceremony::Ceremony, session::SignInMethod, store},
     catalog::Catalog,
     db::{self, Db},
@@ -23,7 +22,6 @@ use t15_fundraiser::{
     stripe::{CreatedSession, PaymentProvider, SessionInfo, SessionRequest, sign},
     trooptrack,
 };
-use axum_extra::extract::cookie::Key;
 use tower::ServiceExt;
 
 const CATALOG: &str = r#"
@@ -46,7 +44,6 @@ items:
     fulfillment: direct_ship
     image: box.jpg
     image_alt: A boxed wreath
-admins: ["admin@example.com"]
 annual_fee:
   scouting_year: "2026-2027"
   amount_cents: 5000
@@ -321,8 +318,6 @@ fn harness_full(catalog: &str, trooptrack: Option<trooptrack::TtConfig>) -> Harn
         limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
         now: Arc::new(move || Utc.timestamp_opt(c.load(Ordering::SeqCst), 0).unwrap()),
         trust_proxy: false,
-        admin_oidc: Arc::new(AdminOidc::dummy_for_tests("https://fundraiser.test")),
-        cookie_key: Key::generate(),
         ceremony: Arc::new(Ceremony::new("https://fundraiser.test").unwrap()),
         invite_ttl: chrono::Duration::hours(72),
         auth_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
