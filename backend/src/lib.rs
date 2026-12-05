@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod annual_fee;
+pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod db;
@@ -60,6 +61,12 @@ pub struct AppState {
     pub admin_oidc: Arc<AdminOidc>,
     /// Encrypts the `/admin` session and login-flow cookies.
     pub cookie_key: Key,
+    /// WebAuthn relying party built from `BASE_URL`.
+    pub ceremony: Arc<auth::ceremony::Ceremony>,
+    /// How long an admin invitation link stays valid (`INVITE_TTL_HOURS`).
+    pub invite_ttl: chrono::Duration,
+    /// Per-address budget for the unauthenticated auth endpoints (login, recovery, invitations).
+    pub auth_limiter: Arc<RateLimiter>,
     /// TroopTrack sync settings; `None` hides the sync (no `TT_PARTNER_TOKEN`).
     pub trooptrack: Option<Arc<trooptrack::TtConfig>>,
 }
@@ -123,7 +130,11 @@ pub fn router(state: AppState, dirs: Option<StaticDirs>) -> Router {
         .route("/api/annual-fee/{payment_id}/status", get(annual_fee::status))
         .route("/api/stripe/webhook", post(webhook))
         .merge(checkout)
-        .merge(admin::routes())
+        .merge(
+            admin::routes()
+                .merge(auth::routes())
+                .layer(middleware::from_fn(auth::reissue_session_cookie)),
+        )
         .route("/api/{*rest}", any(|| async { ApiError::not_found() }));
 
     if let Some(d) = dirs {
