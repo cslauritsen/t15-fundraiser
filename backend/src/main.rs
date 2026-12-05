@@ -4,6 +4,7 @@ use std::time::Duration;
 use t15_fundraiser::{
     AppState, StaticDirs,
     admin::AdminOidc,
+    auth,
     catalog::Catalog,
     config::{CatalogPaths, Config},
     db::{self, Db},
@@ -114,6 +115,7 @@ async fn serve() -> Result<()> {
     )
     .await
     .context("discovering Google OIDC configuration for /admin")?;
+    let ceremony = auth::ceremony::Ceremony::new(&cfg.base_url).context("BASE_URL is not usable for passkeys")?;
     let state = AppState {
         catalog: Arc::new(catalog),
         db,
@@ -125,6 +127,9 @@ async fn serve() -> Result<()> {
         trust_proxy: cfg.trust_proxy,
         admin_oidc: Arc::new(admin_oidc),
         cookie_key: axum_extra::extract::cookie::Key::generate(),
+        ceremony: Arc::new(ceremony),
+        invite_ttl: chrono::Duration::hours(i64::from(cfg.invite_ttl_hours)),
+        auth_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
         trooptrack: cfg.tt_partner_token.map(|partner_token| {
             Arc::new(t15_fundraiser::trooptrack::TtConfig { base_url: cfg.tt_base_url.clone(), partner_token })
         }),

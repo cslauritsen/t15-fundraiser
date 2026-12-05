@@ -15,6 +15,7 @@ use std::time::Duration;
 use t15_fundraiser::{
     AppState,
     admin::AdminOidc,
+    auth::{ceremony::Ceremony, session::SignInMethod, store},
     catalog::Catalog,
     db::{self, Db},
     ratelimit::RateLimiter,
@@ -22,8 +23,7 @@ use t15_fundraiser::{
     stripe::{CreatedSession, PaymentProvider, SessionInfo, SessionRequest, sign},
     trooptrack,
 };
-use axum_extra::extract::cookie::{Cookie, Key, PrivateCookieJar};
-use axum::response::IntoResponse;
+use axum_extra::extract::cookie::Key;
 use tower::ServiceExt;
 
 const CATALOG: &str = r#"
@@ -90,7 +90,8 @@ struct Harness {
     db: Db,
     stripe: Arc<FakeStripe>,
     clock: Arc<AtomicI64>,
-    cookie_key: Key,
+    /// Raw token of the session seeded for `ADMIN` (see `admin_cookie`).
+    admin_token: String,
 }
 
 fn utc(s: &str) -> DateTime<Utc> {
@@ -311,7 +312,6 @@ fn harness_full(catalog: &str, trooptrack: Option<trooptrack::TtConfig>) -> Harn
     let db = Db::open_in_memory().unwrap();
     let clock = Arc::new(AtomicI64::new(utc("2026-10-01T12:00:00Z").timestamp()));
     let c = clock.clone();
-    let cookie_key = Key::generate();
     let state = AppState {
         catalog: Arc::new(Catalog::parse(catalog, |_| true).unwrap()),
         db: db.clone(),
@@ -322,10 +322,20 @@ fn harness_full(catalog: &str, trooptrack: Option<trooptrack::TtConfig>) -> Harn
         now: Arc::new(move || Utc.timestamp_opt(c.load(Ordering::SeqCst), 0).unwrap()),
         trust_proxy: false,
         admin_oidc: Arc::new(AdminOidc::dummy_for_tests("https://fundraiser.test")),
-        cookie_key: cookie_key.clone(),
+        cookie_key: Key::generate(),
+        ceremony: Arc::new(Ceremony::new("https://fundraiser.test").unwrap()),
+        invite_ttl: chrono::Duration::hours(72),
+        auth_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
         trooptrack: trooptrack.map(Arc::new),
     };
-    Harness { app: router(state, None), db, stripe, clock, cookie_key }
+    let admin_token = store::new_token();
+    let (hash, now) = (store::hash_token(&admin_token), (state.now)());
+    db.call_blocking(|c| {
+        let user = store::create_user(c, "00000000-0000-4000-8000-000000000001", ADMIN, "Test Admin", now)?;
+        store::create_session(c, &hash, user, SignInMethod::Passkey.as_str(), "test", now)
+    })
+    .unwrap();
+    Harness { app: router(state, None), db, stripe, clock, admin_token }
 }
 
 async fn send(h: &Harness, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -628,17 +638,13 @@ async fn unknown_api_paths_are_json_404() {
 }
 
 #[tokio::test]
-async fn admin_page_without_session_redirects_to_google_login() {
+async fn admin_page_without_session_shows_sign_in_instead_of_redirecting_to_google() {
     let h = harness();
-    let req = Request::builder().method(Method::GET).uri("/admin").body(Body::empty()).unwrap();
-    let resp = h.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let location = resp.headers().get("location").unwrap().to_str().unwrap();
-    assert!(location.starts_with("https://accounts.google.com/"), "{location}");
-    // A short-lived, encrypted flow cookie is set to carry CSRF/nonce/PKCE state to the callback.
-    let set_cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
-    assert!(set_cookie.starts_with("admin_oidc_flow="), "{set_cookie}");
-    assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+    let (status, headers, html) = admin_get(&h, "/admin", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("location").is_none() && headers.get("set-cookie").is_none(), "{headers:?}");
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("Admin sign-in") && !html.contains("google"), "{html}");
 }
 
 #[tokio::test]
@@ -650,30 +656,105 @@ async fn admin_export_without_session_redirects_to_admin() {
     assert_eq!(resp.headers().get("location").unwrap(), "/admin");
 }
 
-#[tokio::test]
-async fn admin_export_with_bogus_cookie_is_treated_as_signed_out() {
-    let h = harness();
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/admin/export.csv")
-        .header("cookie", "admin_session=not-a-valid-encrypted-value")
-        .body(Body::empty())
-        .unwrap();
+async fn export_status_with_cookie(h: &Harness, cookie: &str) -> (StatusCode, Option<String>) {
+    let req = Request::builder().method(Method::GET).uri("/admin/export.csv").header("cookie", cookie).body(Body::empty()).unwrap();
     let resp = h.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers().get("location").unwrap(), "/admin");
+    let location = resp.headers().get("location").map(|v| v.to_str().unwrap().to_string());
+    (resp.status(), location)
 }
 
 #[tokio::test]
-async fn admin_logout_clears_session_and_redirects() {
+async fn admin_export_with_bogus_cookie_is_treated_as_signed_out() {
     let h = harness();
-    let req = Request::builder().method(Method::GET).uri("/admin/logout").body(Body::empty()).unwrap();
-    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let (status, location) = export_status_with_cookie(&h, "admin_session=not-a-real-token").await;
+    assert_eq!((status, location.as_deref()), (StatusCode::SEE_OTHER, Some("/admin")));
+    // The seeded admin's real session still works, so the harness itself is sound.
+    assert_eq!(export_status_with_cookie(&h, &admin_cookie(&h)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn revoked_session_is_treated_as_signed_out() {
+    let h = harness();
+    let hash = store::hash_token(&h.admin_token);
+    let now = utc("2026-10-01T12:00:00Z");
+    h.db.call(move |c| store::revoke_session_by_hash(c, &hash, now)).await.unwrap();
+    let (status, location) = export_status_with_cookie(&h, &admin_cookie(&h)).await;
+    assert_eq!((status, location.as_deref()), (StatusCode::SEE_OTHER, Some("/admin")));
+}
+
+#[tokio::test]
+async fn disabled_admin_is_treated_as_signed_out_and_regains_access_when_enabled() {
+    let h = harness();
+    let now = utc("2026-10-01T12:00:00Z");
+    let user = h.db.call(|c| store::find_user_by_email(c, ADMIN)).await.unwrap().unwrap();
+    h.db.call(move |c| store::disable_user(c, user.id, "other@example.com", now)).await.unwrap();
+    let (status, _) = export_status_with_cookie(&h, &admin_cookie(&h)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    // Disabling also revoked the session row, so re-enabling does not bring it back.
+    h.db.call(move |c| store::enable_user(c, user.id)).await.unwrap();
+    assert_eq!(export_status_with_cookie(&h, &admin_cookie(&h)).await.0, StatusCode::SEE_OTHER);
+}
+
+async fn post_logout(h: &Harness, cookie: Option<String>, origin: Option<&str>) -> axum::http::Response<Body> {
+    let mut b = Request::builder().method(Method::POST).uri("/admin/logout");
+    if let Some(c) = cookie {
+        b = b.header("cookie", c);
+    }
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    h.app.clone().oneshot(b.body(Body::empty()).unwrap()).await.unwrap()
+}
+
+#[tokio::test]
+async fn admin_logout_is_a_post_that_revokes_the_session_and_clears_the_cookie() {
+    let h = harness();
+    // GET no longer logs anyone out.
+    let req = Request::builder().method(Method::GET).uri("/admin/logout").header("cookie", admin_cookie(&h)).body(Body::empty()).unwrap();
+    assert_eq!(h.app.clone().oneshot(req).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(export_status_with_cookie(&h, &admin_cookie(&h)).await.0, StatusCode::OK);
+
+    let resp = post_logout(&h, Some(admin_cookie(&h)), Some("https://fundraiser.test")).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(resp.headers().get("location").unwrap(), "/");
     let set_cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
-    assert!(set_cookie.starts_with("admin_session="), "{set_cookie}");
-    assert!(set_cookie.contains("Max-Age=0"), "{set_cookie}");
+    assert!(set_cookie.starts_with("admin_session=;") || set_cookie.starts_with("admin_session=\"\""), "{set_cookie}");
+    assert!(set_cookie.contains("Max-Age=0") && set_cookie.contains("Path=/admin"), "{set_cookie}");
+    // The session row itself is revoked, not just the browser's copy of the cookie.
+    let (status, location) = export_status_with_cookie(&h, &admin_cookie(&h)).await;
+    assert_eq!((status, location.as_deref()), (StatusCode::SEE_OTHER, Some("/admin")));
+    // Logging out again, or without any session, still clears the cookie.
+    assert!(post_logout(&h, None, None).await.headers().get("set-cookie").is_some());
+}
+
+#[tokio::test]
+async fn admin_logout_from_a_foreign_origin_is_refused_and_keeps_the_session() {
+    let h = harness();
+    let resp = post_logout(&h, Some(admin_cookie(&h)), Some("https://evil.test")).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(export_status_with_cookie(&h, &admin_cookie(&h)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_home_logs_out_with_a_post_form() {
+    let h = harness();
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(html.contains("<form method=\"post\" action=\"/admin/logout\">"), "{html}");
+    assert!(!html.contains("href=\"/admin/logout\""), "{html}");
+}
+
+#[tokio::test]
+async fn session_cookie_is_reissued_when_last_seen_is_refreshed() {
+    let h = harness();
+    // Within the hour: no Set-Cookie.
+    let req = Request::builder().method(Method::GET).uri("/admin/export.csv").header("cookie", admin_cookie(&h)).body(Body::empty()).unwrap();
+    assert!(h.app.clone().oneshot(req).await.unwrap().headers().get("set-cookie").is_none());
+    h.clock.fetch_add(2 * 3600, Ordering::SeqCst);
+    let req = Request::builder().method(Method::GET).uri("/admin/export.csv").header("cookie", admin_cookie(&h)).body(Body::empty()).unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let set_cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
+    assert!(set_cookie.starts_with(&admin_cookie(&h)), "{set_cookie}");
+    assert!(set_cookie.contains("Max-Age=34560000") && set_cookie.contains("HttpOnly") && set_cookie.contains("Secure"), "{set_cookie}");
 }
 
 #[tokio::test]
@@ -1047,12 +1128,10 @@ async fn order_and_fee_webhooks_are_routed_by_reference_prefix() {
 
 // ---- admin ----------------------------------------------------------------------------------
 
-/// A `Cookie` header value for a signed-in admin, encrypted with the app's key.
+/// A `Cookie` header value for the admin the harness seeded: a real `admin_users` row with a
+/// live `admin_sessions` row, exactly what a passkey sign-in leaves behind.
 fn admin_cookie(h: &Harness) -> String {
-    let session = json!({"email": ADMIN, "expires_at": Utc::now().timestamp() + 3600}).to_string();
-    let resp = PrivateCookieJar::new(h.cookie_key.clone()).add(Cookie::new("admin_session", session)).into_response();
-    let set_cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
-    set_cookie.split(';').next().unwrap().to_string()
+    format!("admin_session={}", h.admin_token)
 }
 
 /// GET as a signed-in admin (or signed out); returns status, headers, and body text.

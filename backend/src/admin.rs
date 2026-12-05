@@ -1,13 +1,13 @@
-//! `/admin` routes: Google OIDC login gated by the `admins` list in catalog.yaml, and a CSV
-//! export of orders (the same data as `t15-fundraiser export`).
+//! `/admin` routes: orders, annual fee, TroopTrack and invoice reports behind passkey sign-in
+//! (`auth`), and a CSV export of orders (the same data as `t15-fundraiser export`).
 //!
-//! Flow:
-//!   GET /admin           -> if a valid admin session cookie is present, show the download
-//!                           page; otherwise redirect into Google's OIDC login.
-//!   GET /admin/callback  -> Google redirects here with `code` and `state`; on success, sets
-//!                           the admin session cookie and redirects back to /admin.
-//!   GET /admin/logout    -> clears the session cookie.
-//!   GET /admin/export.csv -> streams the orders CSV; requires a valid session cookie.
+//! Sign-in itself lives in `auth` (sessions are rows in `admin_sessions`, see
+//! `prompts/passkey_auth.prompt.md`). Handlers here take the `auth::AdminSession` extractor,
+//! which redirects to /admin unless the request carries a live session of an enabled admin.
+//!
+//!   GET /admin           -> the download page when signed in; otherwise the sign-in page.
+//!   POST /admin/logout   -> revokes the session and clears the cookie.
+//!   GET /admin/export.csv -> streams the orders CSV.
 //!   GET /admin/orders    -> orders report: paid and needs-review orders, oldest payment first.
 //!   GET /admin/annual-fees     -> annual camping fee report for one scouting year (`?year=`).
 //!   GET /admin/annual-fees.csv -> annual fees CSV (all years, or `?year=`).
@@ -25,52 +25,41 @@
 //!   POST /admin/scout-matching -> one matching action (`action=`): link exact names, suggest
 //!                                 likely matches, accept/reject a suggestion, link, unlink.
 //!
-//! Every page except the login flow requires the session cookie and redirects to /admin
-//! without it. Pages with names or emails are sent with `Cache-Control: no-store`.
-//!
-//! Both the short-lived login flow state (CSRF token, nonce, PKCE verifier) and the admin
-//! session are kept in encrypted, HttpOnly cookies (`axum-extra`'s `PrivateCookieJar`) rather
-//! than server-side storage, so no session store is needed.
+//! Every page except sign-in requires a session and redirects to /admin without it. Pages with
+//! names or emails are sent with `Cache-Control: no-store`.
 
+use crate::auth::{self, AdminSession};
 use crate::{AppState, db, export, name_match, trooptrack};
-use chrono::{DateTime, Datelike, FixedOffset};
 use axum::{
-    Router,
-    Form,
+    Form, Router,
     extract::{Query, State},
     http::HeaderMap,
     response::{Html, IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
+};
+use axum_extra::extract::CookieJar;
+use chrono::{DateTime, Datelike, FixedOffset};
+use openidconnect::{
+    ClientId, ClientSecret, EmptyAdditionalProviderMetadata, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl,
+    JsonWebKeySetUrl, RedirectUrl,
+    core::{CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreResponseType, CoreSubjectIdentifierType},
 };
 use secrecy::SecretString;
-use axum_extra::extract::{
-    PrivateCookieJar,
-    cookie::{Cookie, SameSite},
-};
-use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, EmptyAdditionalProviderMetadata, EndpointMaybeSet,
-    EndpointNotSet, EndpointSet, IssuerUrl, JsonWebKeySetUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
-    Scope, TokenResponse,
-    core::{
-        CoreAuthenticationFlow, CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreResponseType,
-        CoreSubjectIdentifierType,
-    },
-};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-const FLOW_COOKIE: &str = "admin_oidc_flow";
-const SESSION_COOKIE: &str = "admin_session";
-const FLOW_TTL_SECS: i64 = 10 * 60;
-const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
+// The OIDC client below no longer signs anyone in; it stays only until the OIDC removal phase
+// deletes it together with `AppState::admin_oidc`.
 const GOOGLE_ISSUER: &str = "https://accounts.google.com";
 
 /// The concrete client type produced by `CoreClient::from_provider_metadata`: auth and issuer
 /// endpoints are always present after discovery, while token/userinfo endpoints are checked at
 /// request time (`EndpointMaybeSet`) since the trait bounds don't otherwise let us name this type.
+#[allow(dead_code)]
 type GoogleClient = CoreClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointMaybeSet, EndpointMaybeSet>;
 
 /// Discovered Google OIDC settings, built once at startup. A fresh `CoreClient` is constructed
 /// from these (cheaply, no network I/O) for each request that needs one.
+#[allow(dead_code)]
 pub struct AdminOidc {
     provider_metadata: CoreProviderMetadata,
     client_id: ClientId,
@@ -120,6 +109,7 @@ impl AdminOidc {
         }
     }
 
+    #[allow(dead_code)]
     fn client(&self) -> GoogleClient {
         CoreClient::from_provider_metadata(
             self.provider_metadata.clone(),
@@ -130,25 +120,10 @@ impl AdminOidc {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct FlowData {
-    csrf: String,
-    nonce: String,
-    pkce_verifier: String,
-    expires_at: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SessionData {
-    email: String,
-    expires_at: i64,
-}
-
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/admin", get(admin_page))
-        .route("/admin/callback", get(admin_callback))
-        .route("/admin/logout", get(admin_logout))
+        .route("/admin/logout", post(admin_logout))
         .route("/admin/export.csv", get(admin_export))
         .route("/admin/orders", get(orders_page))
         .route("/admin/annual-fees", get(annual_fees_page))
@@ -162,54 +137,22 @@ pub fn routes() -> Router<AppState> {
 
 /// True for a POST whose `Origin` is some other site. The session cookie is SameSite=Lax, which
 /// already keeps it off cross-site POSTs; this refuses them outright as well.
-fn foreign_origin(st: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn foreign_origin(st: &AppState, headers: &HeaderMap) -> bool {
     headers
         .get(axum::http::header::ORIGIN)
         .and_then(|o| o.to_str().ok())
         .is_some_and(|origin| origin != st.base_url)
 }
 
-fn now_ts() -> i64 {
-    chrono::Utc::now().timestamp()
-}
-
-fn cookie<'c>(st: &AppState, name: &'static str, value: String) -> Cookie<'c> {
-    let mut c = Cookie::new(name, value);
-    c.set_path("/admin");
-    c.set_http_only(true);
-    c.set_same_site(SameSite::Lax);
-    c.set_secure(st.base_url.starts_with("https://"));
-    c
-}
-
-fn expired_cookie<'c>(name: &'static str) -> Cookie<'c> {
-    let mut c = Cookie::new(name, "");
-    c.set_path("/admin");
-    c.set_max_age(time::Duration::ZERO);
-    c
-}
-
-/// The signed-in admin's email, if the session cookie is present, unexpired, and still in
-/// catalog.yaml's `admins` list (so removing an admin from the catalog revokes access without
-/// needing to wait for the cookie to expire).
-fn current_admin(st: &AppState, jar: &PrivateCookieJar) -> Option<String> {
-    let raw = jar.get(SESSION_COOKIE)?;
-    let data: SessionData = serde_json::from_str(raw.value()).ok()?;
-    if data.expires_at < now_ts() || !st.catalog.is_admin(&data.email) {
-        return None;
-    }
-    Some(data.email)
-}
-
-fn html_escape(s: &str) -> String {
+pub(crate) fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn page(status: axum::http::StatusCode, body: impl Into<String>) -> Response {
+pub(crate) fn page(status: axum::http::StatusCode, body: impl Into<String>) -> Response {
     (status, Html(body.into())).into_response()
 }
 
-const ADMIN_STYLE: &str = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+pub(crate) const ADMIN_STYLE: &str = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
 <style>body{font-family:system-ui,sans-serif;margin:1rem;line-height:1.4;color:#1d2521}\
 .scroll{overflow-x:auto}table{border-collapse:collapse;margin:.5rem 0}\
 th,td{border:1px solid #d6dbd4;padding:.3rem .6rem;text-align:left;vertical-align:top}\
@@ -217,7 +160,7 @@ td.n{text-align:right}th{background:#eef0ec}.alert{color:#b3261e;font-weight:700
 .dup{color:#8a5a00;font-weight:600}a{color:#1f5c3a}</style>";
 
 /// A signed-in page. `no-store` because these pages show names and emails.
-fn private_page(title: &str, body: &str) -> Response {
+pub(crate) fn private_page(title: &str, body: &str) -> Response {
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Html(format!("<!doctype html><title>{}</title>{ADMIN_STYLE}{body}", html_escape(title))),
@@ -225,8 +168,8 @@ fn private_page(title: &str, body: &str) -> Response {
         .into_response()
 }
 
-async fn admin_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Response {
-    if let Some(email) = current_admin(&st, &jar) {
+async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -> Response {
+    if let Some(AdminSession { email, .. }) = session {
         let fees = match &st.catalog.annual_fee {
             None => String::new(),
             Some(cfg) => {
@@ -249,7 +192,7 @@ async fn admin_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Respon
                  {fees}\
                  {tt}\
                  {matching}\
-                 <p><a href=\"/admin/logout\">Log out</a></p>",
+                 <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\">Log out</button></form>",
                 html_escape(&email),
                 tt = if st.trooptrack.is_some() {
                     "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>\
@@ -267,117 +210,41 @@ async fn admin_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Respon
         );
     }
 
-    let client = st.admin_oidc.client();
-    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-    let (auth_url, csrf_token, nonce) = client
-        .authorize_url(CoreAuthenticationFlow::AuthorizationCode, CsrfToken::new_random, Nonce::new_random)
-        .add_scope(Scope::new("email".to_string()))
-        .add_scope(Scope::new("profile".to_string()))
-        .set_pkce_challenge(pkce_challenge)
-        .url();
-
-    let flow = FlowData {
-        csrf: csrf_token.secret().clone(),
-        nonce: nonce.secret().clone(),
-        pkce_verifier: pkce_verifier.secret().clone(),
-        expires_at: now_ts() + FLOW_TTL_SECS,
-    };
-    let Ok(flow_json) = serde_json::to_string(&flow) else {
-        return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not start login.");
-    };
-    let jar = jar.add(cookie(&st, FLOW_COOKIE, flow_json));
-    (jar, Redirect::to(auth_url.as_str())).into_response()
+    sign_in_placeholder()
 }
 
-#[derive(Deserialize)]
-struct CallbackQuery {
-    code: Option<String>,
-    state: Option<String>,
-    error: Option<String>,
+/// Stands in for the sign-in page until passkey sign-in lands (`auth::sign_in`).
+fn sign_in_placeholder() -> Response {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Html(format!(
+            "<!doctype html><title>Admin sign-in</title>{ADMIN_STYLE}\
+             <h1>Admin sign-in</h1><p>Passkey sign-in is being rolled out.</p>"
+        )),
+    )
+        .into_response()
 }
 
-async fn admin_callback(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<CallbackQuery>) -> Response {
-    if let Some(e) = q.error {
-        return page(axum::http::StatusCode::FORBIDDEN, format!("Google sign-in failed: {}", html_escape(&e)));
+/// Revokes the session behind the cookie (if there is one) and clears the cookie. POST only, so
+/// a link or image on another site cannot sign an admin out.
+async fn admin_logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if foreign_origin(&st, &headers) {
+        return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
     }
-    let (Some(code), Some(state)) = (q.code, q.state) else {
-        return page(axum::http::StatusCode::BAD_REQUEST, "Missing code or state.");
-    };
-
-    let Some(raw_flow) = jar.get(FLOW_COOKIE) else {
-        return page(axum::http::StatusCode::BAD_REQUEST, "Login session expired. <a href=\"/admin\">Try again</a>.");
-    };
-    let jar = jar.add(expired_cookie(FLOW_COOKIE));
-    let Ok(flow) = serde_json::from_str::<FlowData>(raw_flow.value()) else {
-        return page(axum::http::StatusCode::BAD_REQUEST, "Invalid login session. <a href=\"/admin\">Try again</a>.");
-    };
-    if flow.expires_at < now_ts() {
-        return page(axum::http::StatusCode::BAD_REQUEST, "Login session expired. <a href=\"/admin\">Try again</a>.");
-    }
-    if flow.csrf != state {
-        return page(axum::http::StatusCode::BAD_REQUEST, "Invalid login state.");
-    }
-
-    let client = st.admin_oidc.client();
-    let token_response = match client
-        .exchange_code(AuthorizationCode::new(code))
-        .map(|r| r.set_pkce_verifier(PkceCodeVerifier::new(flow.pkce_verifier)))
-    {
-        Ok(req) => match req.request_async(&st.admin_oidc.http_client).await {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!("admin login: token exchange failed: {e:#}");
-                return page(axum::http::StatusCode::BAD_GATEWAY, "Could not complete sign-in with Google.");
-            }
-        },
-        Err(e) => {
-            tracing::warn!("admin login: building token request failed: {e:#}");
-            return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not complete sign-in with Google.");
-        }
-    };
-
-    let Some(id_token) = token_response.id_token() else {
-        return page(axum::http::StatusCode::BAD_GATEWAY, "Google did not return an ID token.");
-    };
-    let verifier = client.id_token_verifier();
-    let claims = match id_token.claims(&verifier, &Nonce::new(flow.nonce)) {
+    let cookie = match auth::session::revoke_current(&st, &headers).await {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!("admin login: ID token verification failed: {e:#}");
-            return page(axum::http::StatusCode::FORBIDDEN, "Could not verify Google sign-in.");
+            tracing::error!("admin logout: revoking session failed: {e:#}");
+            return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not log out. Please try again.");
         }
     };
-
-    let email = match claims.email() {
-        Some(e) if claims.email_verified() == Some(true) => e.as_str().to_string(),
-        _ => return page(axum::http::StatusCode::FORBIDDEN, "Your Google account has no verified email address."),
-    };
-
-    if !st.catalog.is_admin(&email) {
-        tracing::warn!(email, "admin login rejected: not in catalog admins list");
-        return page(axum::http::StatusCode::FORBIDDEN, "You are not authorized to access this page.");
-    }
-
-    let session = SessionData { email: email.clone(), expires_at: now_ts() + SESSION_TTL_SECS };
-    let Ok(session_json) = serde_json::to_string(&session) else {
-        return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not start session.");
-    };
-    tracing::info!(email, "admin signed in");
-    let jar = jar.add(cookie(&st, SESSION_COOKIE, session_json));
-    (jar, Redirect::to("/admin")).into_response()
-}
-
-async fn admin_logout(jar: PrivateCookieJar) -> Response {
-    let jar = jar.add(expired_cookie(SESSION_COOKIE));
+    tracing::info!("admin signed out");
     // Redirect to the homepage rather than back to /admin: some password managers auto-follow
     // a login redirect and would immediately sign back in, making logout look like a no-op loop.
-    (jar, Redirect::to("/")).into_response()
+    (CookieJar::new().add(cookie), Redirect::to("/")).into_response()
 }
 
-async fn admin_export(State(st): State<AppState>, jar: PrivateCookieJar) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn admin_export(State(st): State<AppState>, AdminSession { email, .. }: AdminSession) -> Response {
 
     let rows = match st.db.call(|c| db::list_orders_for_export(c)).await {
         Ok(r) => r,
@@ -408,10 +275,7 @@ async fn admin_export(State(st): State<AppState>, jar: PrivateCookieJar) -> Resp
 // Orders report
 // ---------------------------------------------------------------------------------------------
 
-async fn orders_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn orders_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession) -> Response {
     let rows = match st.db.call(|c| db::list_orders_for_export(c)).await {
         Ok(r) => r,
         Err(e) => {
@@ -576,10 +440,7 @@ struct FeeReport {
     rows: Vec<db::AnnualFeeRow>,
 }
 
-async fn annual_fees_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<YearQuery>) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn annual_fees_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession, Query(q): Query<YearQuery>) -> Response {
     let cfg = st.catalog.annual_fee.as_ref();
     let requested = q.year().or_else(|| cfg.map(|c| c.scouting_year.clone()));
     let loaded = st
@@ -702,10 +563,7 @@ fn fee_report_html(
     h
 }
 
-async fn annual_fees_csv(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<YearQuery>) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn annual_fees_csv(State(st): State<AppState>, AdminSession { email, .. }: AdminSession, Query(q): Query<YearQuery>) -> Response {
     let year = q.year();
     let y = year.clone();
     let rows = match st.db.call(move |c| db::list_annual_fees(c, y.as_deref())).await {
@@ -769,23 +627,17 @@ enum TtNotice {
     Error(String),
 }
 
-async fn trooptrack_page(State(st): State<AppState>, jar: PrivateCookieJar) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn trooptrack_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession) -> Response {
     tracing::info!(email, "admin viewed trooptrack sync page");
     render_trooptrack(&st, None, None).await
 }
 
 async fn trooptrack_sync(
     State(st): State<AppState>,
-    jar: PrivateCookieJar,
+    AdminSession { email, .. }: AdminSession,
     headers: HeaderMap,
     Form(form): Form<TtSyncForm>,
 ) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
     if foreign_origin(&st, &headers) {
         tracing::warn!(email, "trooptrack sync rejected: foreign origin");
         return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
@@ -1088,10 +940,7 @@ fn matching_notice(code: &str) -> Option<(bool, String)> {
     })
 }
 
-async fn matching_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<MatchingQuery>) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn matching_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession, Query(q): Query<MatchingQuery>) -> Response {
     let year = match q.year.map(|y| y.trim().to_string()).filter(|y| !y.is_empty()) {
         Some(y) => y,
         None => default_fee_year(&st).await,
@@ -1120,13 +969,10 @@ async fn matching_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(
 
 async fn matching_action(
     State(st): State<AppState>,
-    jar: PrivateCookieJar,
+    AdminSession { email, .. }: AdminSession,
     headers: HeaderMap,
     Form(form): Form<MatchingForm>,
 ) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
     if foreign_origin(&st, &headers) {
         tracing::warn!(email, "scout matching action rejected: foreign origin");
         return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
@@ -1391,10 +1237,7 @@ fn members_url(kind: &str, status: &str, sort: &str) -> String {
     format!("/admin/members?kind={kind}&status={status}&sort={sort}")
 }
 
-async fn members_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<MembersQuery>) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn members_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession, Query(q): Query<MembersQuery>) -> Response {
     let filters = members_filters(q.kind.as_deref(), q.status.as_deref(), q.sort.as_deref());
     let members = match st.db.call(|c| db::list_members(c)).await {
         Ok(m) => m,
@@ -1410,13 +1253,10 @@ async fn members_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(q
 
 async fn members_action(
     State(st): State<AppState>,
-    jar: PrivateCookieJar,
+    AdminSession { email, .. }: AdminSession,
     headers: HeaderMap,
     Form(form): Form<MembersForm>,
 ) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
     if foreign_origin(&st, &headers) {
         tracing::warn!(email, "members action rejected: foreign origin");
         return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
@@ -1577,10 +1417,7 @@ async fn load_invoices(st: &AppState, year: &str) -> Result<Option<(Vec<db::Bill
     Ok(Some(r))
 }
 
-async fn invoices_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<InvoicesQuery>) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn invoices_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession, Query(q): Query<InvoicesQuery>) -> Response {
     let year = match q.year.map(|y| y.trim().to_string()).filter(|y| !y.is_empty()) {
         Some(y) => y,
         None => default_fee_year(&st).await,
@@ -1610,13 +1447,10 @@ async fn invoices_page(State(st): State<AppState>, jar: PrivateCookieJar, Query(
 
 async fn invoices_action(
     State(st): State<AppState>,
-    jar: PrivateCookieJar,
+    AdminSession { email, .. }: AdminSession,
     headers: HeaderMap,
     Form(form): Form<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
     if foreign_origin(&st, &headers) {
         tracing::warn!(email, "invoice action rejected: foreign origin");
         return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
@@ -1674,10 +1508,7 @@ async fn invoices_action(
     }
 }
 
-async fn invoices_csv(State(st): State<AppState>, jar: PrivateCookieJar, Query(q): Query<InvoicesQuery>) -> Response {
-    let Some(email) = current_admin(&st, &jar) else {
-        return Redirect::to("/admin").into_response();
-    };
+async fn invoices_csv(State(st): State<AppState>, AdminSession { email, .. }: AdminSession, Query(q): Query<InvoicesQuery>) -> Response {
     let year = match q.year.map(|y| y.trim().to_string()).filter(|y| !y.is_empty()) {
         Some(y) => y,
         None => default_fee_year(&st).await,
