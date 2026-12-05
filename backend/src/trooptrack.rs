@@ -16,7 +16,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use trooptrack_api_client::{ApiClient, ApiClientConfig, ApiError, models::EventDetailsResponse};
+use trooptrack_api_client::{ApiClient, ApiClientConfig, ApiError};
 
 /// Event details are fetched one request per event; this many at a time.
 const DETAIL_CONCURRENCY: usize = 4;
@@ -215,29 +215,33 @@ pub fn parse_event_list(v: &Value) -> Vec<ListedEvent> {
 }
 
 /// The event (list fields, overridden by any the details carry) and its invitees.
+///
+/// Read field by field rather than through the client's typed `EventDetailsResponse`: TroopTrack
+/// sends some fields as numbers that the type declares as strings (`camping_nights: 2`), and one
+/// mismatch made the whole response fail to parse, silently dropping every invitee.
 pub fn parse_event_details(listed: &ListedEvent, v: &Value) -> (TtEvent, Vec<TtAttendance>) {
-    let parsed: Option<EventDetailsResponse> = serde_json::from_value(v.clone()).ok();
-    let details = parsed.as_ref().and_then(|p| p.event.as_ref());
-    let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
+    let d = v.get("event").filter(|e| e.is_object()).unwrap_or(&Value::Null);
     let event = TtEvent {
         tt_event_id: listed.id,
-        title: details.and_then(|d| nonempty(&d.title)).unwrap_or_else(|| listed.title.clone()),
-        event_type: details.and_then(|d| nonempty(&d.event_type)).unwrap_or_else(|| listed.event_type.clone()),
-        activity_at: details.and_then(|d| nonempty(&d.activity_at)).or_else(|| listed.activity_at.clone()),
-        end_at: details.and_then(|d| nonempty(&d.end_at)).or_else(|| listed.end_at.clone()),
-        youth_fee: details.and_then(|d| nonempty(&d.dues)),
+        title: str_field(d, &["title"]).unwrap_or_else(|| listed.title.clone()),
+        event_type: str_field(d, &["event_type"]).unwrap_or_else(|| listed.event_type.clone()),
+        activity_at: str_field(d, &["activity_at"]).or_else(|| listed.activity_at.clone()),
+        end_at: str_field(d, &["end_at"]).or_else(|| listed.end_at.clone()),
     };
-    let attendance = parsed
-        .map(|p| p.invitees)
-        .unwrap_or_default()
-        .into_iter()
+    let attendance = list(v, &["invitees"])
+        .iter()
         .filter_map(|i| {
+            let attended = match i.get("attended") {
+                Some(Value::String(a)) => a.trim().eq_ignore_ascii_case("yes"),
+                Some(Value::Bool(b)) => *b,
+                _ => false,
+            };
             Some(TtAttendance {
                 tt_event_id: listed.id,
-                tt_user_id: i.user_id?,
-                name: i.name.unwrap_or_default(),
-                rsvp_status: i.rsvp_status,
-                attended: i.attended.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("yes")),
+                tt_user_id: id_field(i, &["user_id"])?,
+                name: str_field(i, &["name"]).unwrap_or_default(),
+                rsvp_status: str_field(i, &["rsvp_status"]),
+                attended,
             })
         })
         .collect();
@@ -301,13 +305,19 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!((list[0].id, list[0].event_type.as_str()), (101, "Campout"));
 
+        // The shape TroopTrack really sends: numbers where the client's typed model expects
+        // strings (camping_nights, hiking_miles), and a key with a question mark.
         let details = json!({
-            "event": {"event_id": 101, "title": "Fall Campout at Beaumont", "dues": "40.0"},
+            "event": {"event_id": 101, "title": "Fall Campout at Beaumont", "dues": "40.0", "adult_fee": "0.00",
+                      "camping_nights": 2, "hiking_miles": 0, "service_hours": 0, "canoeing_miles": 0,
+                      "is_registration_closed?": true, "payment_required_to_rsvp": false},
+            "family": [],
             "my_status": {"user_id": 1, "attended": "yes"},
             "invitees": [
                 {"event_tracker_id": 1, "user_id": 7, "name": "Alex Smith", "rsvp_status": "yes", "attended": "yes"},
                 {"event_tracker_id": 2, "user_id": 8, "name": "Jordan Brown", "rsvp_status": "no", "attended": "no"},
                 {"event_tracker_id": 3, "user_id": 9, "name": "Sam Doe", "attended": null},
+                {"event_tracker_id": 5, "user_id": "10", "name": "Lee Park", "number_of_adult_guests": 0, "attended": "Yes"},
                 {"event_tracker_id": 4, "name": "no user id", "attended": "yes"}
             ]
         });
@@ -315,15 +325,14 @@ mod tests {
         assert_eq!(ev.title, "Fall Campout at Beaumont");
         assert_eq!(ev.event_type, "Campout");
         assert_eq!(ev.activity_at.as_deref(), Some("2026-09-18T18:00:00.000-04:00"));
-        assert_eq!(ev.youth_fee.as_deref(), Some("40.0"));
-        assert_eq!(att.iter().map(|a| (a.tt_user_id, a.attended)).collect::<Vec<_>>(), vec![(7, true), (8, false), (9, false)]);
+        assert_eq!(att.iter().map(|a| (a.tt_user_id, a.attended)).collect::<Vec<_>>(), vec![(7, true), (8, false), (9, false), (10, true)]);
     }
 
     #[test]
     fn unparseable_details_keep_the_list_fields() {
         let listed = ListedEvent { id: 5, title: "T".into(), event_type: "Campout".into(), activity_at: None, end_at: None };
         let (ev, att) = parse_event_details(&listed, &json!({"raw": "<html>"}));
-        assert_eq!((ev.title.as_str(), ev.youth_fee), ("T", None));
+        assert_eq!(ev.title, "T");
         assert!(att.is_empty());
     }
 }

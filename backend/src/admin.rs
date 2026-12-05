@@ -894,12 +894,14 @@ async fn render_trooptrack(st: &AppState, notice: Option<TtNotice>, values: Opti
         }
     });
     let offset = st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset());
+    let rate = st.catalog.annual_fee.as_ref().and_then(|c| c.campout_rate_cents);
     private_page(
         "TroopTrack sync",
-        &trooptrack_html(st.trooptrack.is_some(), notice.as_ref(), &values, last.as_ref(), &events, &unknown, offset),
+        &trooptrack_html(st.trooptrack.is_some(), notice.as_ref(), &values, last.as_ref(), &events, &unknown, rate, offset),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trooptrack_html(
     configured: bool,
     notice: Option<&TtNotice>,
@@ -907,6 +909,7 @@ fn trooptrack_html(
     last: Option<&db::TtSyncRun>,
     events: &[db::TtEventSummary],
     unknown: &[db::TtUser],
+    campout_rate_cents: Option<i64>,
     offset: FixedOffset,
 ) -> String {
     let esc = |s: &str| html_escape(s);
@@ -988,10 +991,24 @@ fn trooptrack_html(
     }
 
     h += &format!("<h2>Synced events ({})</h2>", events.len());
+    h += &match campout_rate_cents {
+        Some(c) => format!(
+            "<p>Scouts who didn't pay the annual fee are billed {} per campout attended \
+             (<code>campout_rate_cents</code> in catalog.yaml).</p>",
+            shared::format_cents(c)
+        ),
+        None => "<p>No campout rate set: add <code>campout_rate_cents</code> to the <code>annual_fee</code> block \
+                 in catalog.yaml.</p>"
+            .to_string(),
+    };
     if events.is_empty() {
         h += "<p>None yet.</p>";
-    } else {
-        h += "<div class=\"scroll\"><table><tr><th>Date</th><th>Event</th><th>Type</th><th>Youth fee</th>\
+    } else if events.iter().all(|s| s.youth_attended + s.adults_attended + s.unknown_attended == 0) {
+        h += "<p class=\"alert\">No one is marked as attending any of these events. Check that attendance is \
+              recorded in TroopTrack.</p>";
+    }
+    if !events.is_empty() {
+        h += "<div class=\"scroll\"><table><tr><th>Date</th><th>Event</th><th>Type</th>\
               <th>Youth attended</th><th>Adults attended</th><th>Unclassified attended</th></tr>";
         for s in events {
             let e = &s.event;
@@ -1001,12 +1018,11 @@ fn trooptrack_html(
                 "0".into()
             };
             h += &format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>\
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td>\
                  <td class=\"n\">{}</td><td class=\"n\">{unknown_cell}</td></tr>",
                 e.activity_at.as_deref().map(|t| local_date(t, offset)).unwrap_or_default(),
                 esc(&e.title),
                 esc(&e.event_type),
-                esc(e.youth_fee.as_deref().unwrap_or("")),
                 s.youth_attended,
                 s.adults_attended,
             );

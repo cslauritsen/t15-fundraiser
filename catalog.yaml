@@ -167,3 +167,4 @@ annual_fee:
   closes_at: "2027-10-31T23:59:59-04:00"   # payments rejected after this moment
   max_scouts: 8                            # per checkout, 1-10
   note: "Covers campouts from August 2026 through June 2027."   # optional, shown on the page
+  # campout_rate_cents: 4000               # optional: billed per campout attended to scouts who didn't pay

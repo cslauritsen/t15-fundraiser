@@ -135,10 +135,12 @@ CREATE TABLE match_rejections (
 /// fresh database gets every version in turn, and an existing one just gains the new tables.
 /// Version 5: a treasurer-set "active" flag on TroopTrack members, for sorting and filtering
 /// (people join and fade away). TroopTrack has no such field and a re-sync never changes it.
+/// Also drops TroopTrack's per-event youth fee: the campout rate comes from catalog.yaml.
 const SCHEMA_V5: &str = "
 ALTER TABLE tt_users ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1));
 ALTER TABLE tt_users ADD COLUMN active_set_by TEXT;
 ALTER TABLE tt_users ADD COLUMN active_set_at TEXT;
+ALTER TABLE tt_events DROP COLUMN youth_fee;
 ";
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -605,8 +607,6 @@ pub struct TtEvent {
     pub event_type: String,
     pub activity_at: Option<String>,
     pub end_at: Option<String>,
-    /// TroopTrack's per-youth fee (`dues`), as TroopTrack formats it.
-    pub youth_fee: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -654,12 +654,11 @@ pub fn store_tt_snapshot(conn: &mut Connection, snap: &TtSnapshot, run: &TtSyncR
     }
     for e in &snap.events {
         tx.execute(
-            "INSERT INTO tt_events (tt_event_id, title, event_type, activity_at, end_at, youth_fee, synced_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO tt_events (tt_event_id, title, event_type, activity_at, end_at, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (tt_event_id) DO UPDATE SET title = excluded.title, event_type = excluded.event_type,
-                 activity_at = excluded.activity_at, end_at = excluded.end_at, youth_fee = excluded.youth_fee,
-                 synced_at = excluded.synced_at",
-            params![e.tt_event_id, e.title, e.event_type, e.activity_at, e.end_at, e.youth_fee, run.synced_at],
+                 activity_at = excluded.activity_at, end_at = excluded.end_at, synced_at = excluded.synced_at",
+            params![e.tt_event_id, e.title, e.event_type, e.activity_at, e.end_at, run.synced_at],
         )?;
         tx.execute("DELETE FROM tt_attendance WHERE tt_event_id = ?1", [e.tt_event_id])?;
     }
@@ -712,7 +711,7 @@ pub struct TtEventSummary {
 /// Stored events, oldest first.
 pub fn list_tt_events(conn: &Connection) -> rusqlite::Result<Vec<TtEventSummary>> {
     let mut stmt = conn.prepare(
-        "SELECT e.tt_event_id, e.title, e.event_type, e.activity_at, e.end_at, e.youth_fee,
+        "SELECT e.tt_event_id, e.title, e.event_type, e.activity_at, e.end_at,
                 COALESCE(SUM(a.attended AND u.member_kind = 'youth'), 0),
                 COALESCE(SUM(a.attended AND u.member_kind = 'adult'), 0),
                 COALESCE(SUM(a.attended AND (u.member_kind IS NULL OR u.member_kind = 'unknown')), 0)
@@ -730,11 +729,10 @@ pub fn list_tt_events(conn: &Connection) -> rusqlite::Result<Vec<TtEventSummary>
                 event_type: r.get(2)?,
                 activity_at: r.get(3)?,
                 end_at: r.get(4)?,
-                youth_fee: r.get(5)?,
             },
-            youth_attended: r.get(6)?,
-            adults_attended: r.get(7)?,
-            unknown_attended: r.get(8)?,
+            youth_attended: r.get(5)?,
+            adults_attended: r.get(6)?,
+            unknown_attended: r.get(7)?,
         })
     })?
     .collect()
@@ -1069,7 +1067,6 @@ mod tests {
             event_type: "Campout".into(),
             activity_at: Some(format!("2026-09-{id:02}T18:00:00-04:00")),
             end_at: None,
-            youth_fee: Some("$40.00".into()),
         }
     }
 
@@ -1224,7 +1221,6 @@ mod tests {
             event_type: "Campout".into(),
             activity_at: Some(at.into()),
             end_at: None,
-            youth_fee: None,
         };
         let att = |e: i64, u: i64, attended: bool| TtAttendance {
             tt_event_id: e,
@@ -1252,5 +1248,49 @@ mod tests {
         assert!(!m[1].active);
         assert_eq!(m[1].active_set, Some(("t@x".into(), "now".into())));
         assert_eq!(inactive_member_ids(&conn).unwrap(), std::collections::HashSet::from([2]));
+    }
+
+    #[test]
+    fn v4_database_with_trooptrack_data_migrates_to_v5() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} PRAGMA user_version = 4;")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tt_users (tt_user_id, first_name, last_name, member_kind, synced_at)
+                 VALUES (7, 'Alex', 'Smith', 'unknown', 'then');
+             INSERT INTO tt_events (tt_event_id, title, event_type, activity_at, end_at, youth_fee, synced_at)
+                 VALUES (101, 'Fall Campout', 'Campout', '2026-09-18T18:00:00-04:00', NULL, '40.0', 'then');
+             INSERT INTO tt_attendance (tt_event_id, tt_user_id, name, rsvp_status, attended)
+                 VALUES (101, 7, 'Alex Smith', 'yes', 1);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 5);
+        let cols: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('tt_events')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!cols.contains(&"youth_fee".to_string()), "{cols:?}");
+        let events = list_tt_events(&conn).unwrap();
+        assert_eq!((events.len(), events[0].unknown_attended), (1, 1));
+        let m = list_members(&conn).unwrap();
+        assert_eq!((m[0].active, m[0].attended), (true, 1));
+        // And the stored data still takes a fresh sync.
+        let run = TtSyncRun {
+            synced_by: "t@x".into(),
+            synced_at: "now".into(),
+            start_on: "2026-08-01".into(),
+            end_on: "2027-07-31".into(),
+            event_types: "Campout".into(),
+            users: 1,
+            events: 0,
+            attendees: 0,
+        };
+        let users = vec![TtUser { tt_user_id: 7, first_name: "Alex".into(), last_name: "Smith".into(), kind: MemberKind::Youth }];
+        store_tt_snapshot(&mut conn, &TtSnapshot { users, ..Default::default() }, &run).unwrap();
+        assert_eq!(list_tt_events(&conn).unwrap()[0].youth_attended, 1);
     }
 }

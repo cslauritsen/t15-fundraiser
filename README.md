@@ -116,6 +116,8 @@ annual_fee:
   closes_at: "2027-01-31T23:59:59-05:00"   # required, RFC 3339 with explicit offset
   max_scouts: 8                            # scouts per checkout, 1-10
   note: "Covers campouts from September through August."   # optional
+  campout_rate_cents: 4000                 # optional: billed per campout attended to scouts who
+                                           # didn't pay this fee (shown on /admin/trooptrack)
 ```
 
 `closes_at` is separate from the greenery `closes_at`: after it the page says payments are closed
