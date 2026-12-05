@@ -159,6 +159,75 @@ CREATE TABLE campout_invoices (
 CREATE INDEX campout_invoices_number ON campout_invoices(invoice_number);
 ";
 
+/// Version 7: passkey sign-in for /admin. Admin accounts, their WebAuthn credentials, recovery
+/// codes, invitations, sessions and in-flight ceremonies. Tokens and codes are random and
+/// high-entropy, so only their SHA-256 hex digest is stored. Admin rows are never deleted (they
+/// are only disabled), which keeps the `*_by` audit columns elsewhere meaningful.
+const SCHEMA_V7: &str = "
+CREATE TABLE admin_users (
+    id            INTEGER PRIMARY KEY,
+    webauthn_id   TEXT NOT NULL UNIQUE,
+    email         TEXT NOT NULL UNIQUE,
+    display_name  TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    disabled_at   TEXT,
+    disabled_by   TEXT
+);
+CREATE TABLE admin_passkeys (
+    id             INTEGER PRIMARY KEY,
+    user_id        INTEGER NOT NULL REFERENCES admin_users(id),
+    credential_id  TEXT NOT NULL UNIQUE,
+    passkey_json   TEXT NOT NULL,
+    nickname       TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    last_used_at   TEXT
+);
+CREATE TABLE admin_recovery_codes (
+    id          INTEGER PRIMARY KEY,
+    user_id     INTEGER NOT NULL REFERENCES admin_users(id),
+    code_hash   TEXT NOT NULL UNIQUE,
+    created_at  TEXT NOT NULL,
+    used_at     TEXT
+);
+CREATE TABLE admin_invitations (
+    id            INTEGER PRIMARY KEY,
+    token_hash    TEXT NOT NULL UNIQUE,
+    email         TEXT NOT NULL,
+    display_name  TEXT NOT NULL,
+    created_by    TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    expires_at    TEXT NOT NULL,
+    used_at       TEXT,
+    revoked_at    TEXT,
+    revoked_by    TEXT
+);
+CREATE TABLE admin_sessions (
+    id                INTEGER PRIMARY KEY,
+    token_hash        TEXT NOT NULL UNIQUE,
+    user_id           INTEGER NOT NULL REFERENCES admin_users(id),
+    created_at        TEXT NOT NULL,
+    last_seen_at      TEXT NOT NULL,
+    last_verified_at  TEXT NOT NULL,
+    signed_in_with    TEXT NOT NULL,
+    user_agent        TEXT NOT NULL,
+    revoked_at        TEXT
+);
+CREATE TABLE admin_webauthn_challenges (
+    id             TEXT PRIMARY KEY,
+    kind           TEXT NOT NULL,
+    user_id        INTEGER,
+    invitation_id  INTEGER,
+    state_json     TEXT NOT NULL,
+    expires_at     TEXT NOT NULL
+);
+CREATE TABLE admin_recovery_failures (
+    id         INTEGER PRIMARY KEY,
+    email      TEXT NOT NULL,
+    failed_at  TEXT NOT NULL
+);
+CREATE INDEX admin_recovery_failures_email ON admin_recovery_failures(email, failed_at);
+";
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -178,6 +247,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 6 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
+    }
+    if version < 7 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"))?;
     }
     Ok(())
 }
@@ -206,6 +278,13 @@ impl Db {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
         migrate(&conn)?;
         Ok(Db { conn: Arc::new(Mutex::new(conn)) })
+    }
+
+    /// Runs `f` on the calling thread. For synchronous setup code (tests, the CLI) that has no
+    /// runtime to await on; request handlers use `call`.
+    pub fn call_blocking<T>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let mut guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut guard).map_err(Into::into)
     }
 
     pub async fn call<T: Send + 'static>(
@@ -1148,7 +1227,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7);
         assert_eq!(annual_fee_years(&conn).unwrap(), Vec::<String>::new());
         // Idempotent.
         migrate(&conn).unwrap();
@@ -1169,7 +1248,7 @@ mod tests {
         migrate(&conn).unwrap();
 
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7);
         let o = get_order(&conn, "o1").unwrap().unwrap();
         assert_eq!((o.status, o.total_cents, o.lines.len()), (OrderStatus::Paid, 3500, 1));
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
@@ -1384,6 +1463,42 @@ mod tests {
     }
 
     #[test]
+    fn v6_database_with_data_migrates_to_v7() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "{SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} {SCHEMA_V5} {SCHEMA_V6} PRAGMA user_version = 6;"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO tt_users (tt_user_id, first_name, last_name, member_kind, synced_at)
+                 VALUES (7, 'Alex', 'Smith', 'unknown', 'then');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 7);
+        assert_eq!(list_members(&conn).unwrap().len(), 1, "existing data survives");
+        // The new tables accept rows, and the foreign keys are wired up.
+        conn.execute_batch(
+            "INSERT INTO admin_users (id, webauthn_id, email, display_name, created_at)
+                 VALUES (1, 'w', 'a@x', 'A', 'now');
+             INSERT INTO admin_passkeys (user_id, credential_id, passkey_json, nickname, created_at)
+                 VALUES (1, 'c', '{}', 'key', 'now');
+             INSERT INTO admin_recovery_failures (email, failed_at) VALUES ('a@x', 'now');",
+        )
+        .unwrap();
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'admin_recovery_failures_email'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+        migrate(&conn).unwrap();
+    }
+
+    #[test]
     fn v4_database_with_trooptrack_data_migrates_to_v5() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!("{SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} PRAGMA user_version = 4;")).unwrap();
@@ -1398,7 +1513,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7);
         let cols: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('tt_events')")
             .unwrap()
