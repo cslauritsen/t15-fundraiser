@@ -17,6 +17,8 @@ pub struct Config {
     pub oidc_client_id: String,
     /// Google OAuth2 client secret for the /admin OIDC login.
     pub oidc_client_secret: SecretString,
+    /// How long an admin invitation link stays valid.
+    pub invite_ttl_hours: u32,
     /// Trust `X-Forwarded-For` for rate limiting (only behind a reverse proxy).
     pub trust_proxy: bool,
     pub allow_missing_images: bool,
@@ -48,6 +50,23 @@ fn required_secret(env_name: &str, file_path: &str) -> Result<String> {
     Ok(text)
 }
 
+const DEFAULT_INVITE_TTL_HOURS: u32 = 72;
+
+/// Parses `INVITE_TTL_HOURS`: unset means the default; anything but a whole number from 1 to
+/// 720 (30 days) is an error.
+fn parse_invite_ttl_hours(raw: Option<&str>) -> Result<u32> {
+    let Some(raw) = raw else { return Ok(DEFAULT_INVITE_TTL_HOURS) };
+    match raw.trim().parse::<u32>() {
+        Ok(h) if (1..=720).contains(&h) => Ok(h),
+        _ => bail!("INVITE_TTL_HOURS must be a whole number of hours from 1 to 720, got {raw:?}"),
+    }
+}
+
+/// `INVITE_TTL_HOURS` from the environment, validated. Needed by `serve` and `invite-admin`.
+pub fn invite_ttl_hours_from_env() -> Result<u32> {
+    parse_invite_ttl_hours(var("INVITE_TTL_HOURS").as_deref())
+}
+
 fn flag(name: &str) -> bool {
     matches!(var(name).as_deref(), Some("1" | "true" | "yes"))
 }
@@ -77,6 +96,7 @@ impl Config {
             stripe_webhook_secret: required("STRIPE_WEBHOOK_SECRET")?.into(),
             oidc_client_id: required_secret("OIDC_CLIENT_ID", "/run/secrets/client_id")?,
             oidc_client_secret: required_secret("OIDC_CLIENT_SECRET", "/run/secrets/client_secret")?.into(),
+            invite_ttl_hours: invite_ttl_hours_from_env()?,
             trust_proxy: flag("TRUST_PROXY"),
             allow_missing_images: flag("ALLOW_MISSING_IMAGES"),
             tt_partner_token: var("TT_PARTNER_TOKEN").map(Into::into),
@@ -102,6 +122,26 @@ impl CatalogPaths {
             catalog_path: var("CATALOG_PATH").unwrap_or_else(|| "./catalog.yaml".into()).into(),
             images_dir: static_dir.join("images"),
             check_images: !flag("ALLOW_MISSING_IMAGES"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_ttl_defaults_and_accepts_the_allowed_range() {
+        assert_eq!(parse_invite_ttl_hours(None).unwrap(), 72);
+        assert_eq!(parse_invite_ttl_hours(Some("1")).unwrap(), 1);
+        assert_eq!(parse_invite_ttl_hours(Some(" 24 ")).unwrap(), 24);
+        assert_eq!(parse_invite_ttl_hours(Some("720")).unwrap(), 720);
+    }
+
+    #[test]
+    fn invite_ttl_rejects_values_outside_one_to_720() {
+        for bad in ["0", "721", "-5", "1.5", "three", ""] {
+            assert!(parse_invite_ttl_hours(Some(bad)).is_err(), "{bad:?}");
         }
     }
 }
