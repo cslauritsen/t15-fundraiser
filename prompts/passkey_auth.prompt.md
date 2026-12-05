@@ -147,6 +147,17 @@ CREATE TABLE admin_webauthn_challenges (
 );
 ```
 
+```sql
+CREATE TABLE admin_recovery_failures (
+    id         INTEGER PRIMARY KEY,
+    email      TEXT NOT NULL,               -- lowercased, as typed; may not be a real admin
+    failed_at  TEXT NOT NULL
+);
+CREATE INDEX admin_recovery_failures_email ON admin_recovery_failures(email, failed_at);
+```
+
+Rows older than the 15-minute window are deleted in the same cleanup as expired challenges.
+
 Add a migration test in the style of the existing ones (a V6 database with data migrates to V7).
 Existing `synced_by`, `linked_by`, `recorded_by` and similar columns keep holding the admin's
 email and need no change.
@@ -188,7 +199,7 @@ The auth code is a module directory in the backend, not a separate crate and not
 backend/src/auth/
     mod.rs        routes(), the signed-in-admin extractor, shared types
     ceremony.rs   the only file that calls the WebAuthn library
-    store.rs      database functions for the six admin_* tables
+    store.rs      database functions for the admin_* tables
     session.rs    session cookie, lookup, step-up
     invite.rs     invitation and recovery-code handlers and token/code generation
     pages.rs      HTML for sign-in, invitation, account and users pages
@@ -331,8 +342,14 @@ this admin first".
 - Add a second `RateLimiter` for the unauthenticated auth endpoints (login start and finish,
   recover, invitation start and finish), keyed by `client_key`: 10 requests per minute per
   address.
-- Recovery attempts are also limited per email: 5 failures in 15 minutes, counted in memory,
-  after which that email gets the generic error until the window passes.
+- Recovery attempts are also limited per email: 5 failures in 15 minutes, after which that
+  email gets the generic error until the window passes. Failures are counted in the database
+  (`admin_recovery_failures`), not in memory, so the limit holds across restarts and across
+  instances sharing the database.
+- Nothing that sign-in correctness or lockout depends on is kept in process memory: challenge
+  state, sessions and recovery failures are all rows. The per-address limiter is the existing
+  in-memory `RateLimiter` and is best-effort only; with more than one instance each would allow
+  its own budget.
 - Invitation tokens and session tokens are compared by hash lookup, never by string comparison.
 
 ## 9. Logging
