@@ -170,9 +170,39 @@ it, that the `debian:bookworm-slim` runtime image has `libssl3` (install it expl
 Dockerfile instead of relying on `ca-certificates` to pull it in), and that
 `build-linux-amd64.sh` and the release workflow still pass.
 
+If OpenSSL turns out to be a problem, the fallback is `passki`, a pure-Rust WebAuthn library
+covering the same ceremony layer. It is young (0.3) and has not been evaluated for this project,
+so read its code and tests before adopting it. Keep all library calls inside
+`auth/ceremony.rs` (§5.1) so that swapping libraries touches one file.
+
 **Check against the crate docs:** sign-in without an email field needs discoverable
 credentials. Confirm that the registration options request one (`residentKey: required`); if
 `start_passkey_registration` does not, set it on the options before sending them to the browser.
+
+### 5.1 Module layout
+
+The auth code is a module directory in the backend, not a separate crate and not more code in
+`admin.rs` (already about 1,900 lines):
+
+```
+backend/src/auth/
+    mod.rs        routes(), the signed-in-admin extractor, shared types
+    ceremony.rs   the only file that calls the WebAuthn library
+    store.rs      database functions for the six admin_* tables
+    session.rs    session cookie, lookup, step-up
+    invite.rs     invitation and recovery-code handlers and token/code generation
+    pages.rs      HTML for sign-in, invitation, account and users pages
+    webauthn.js   served at /admin/webauthn.js via include_str!
+```
+
+Keep the interface to the rest of the backend narrow: `auth::routes()`, the extractor that
+yields the signed-in admin (id and email), and the CLI entry point for `invite-admin`. The
+report handlers in `admin.rs` use only the extractor. The V7 schema constant stays in `db.rs`
+with the other migrations; the page helpers and `ADMIN_STYLE` that both modules need become
+`pub(crate)`.
+
+With that boundary, moving the module into a workspace crate later is mostly moving files. Do
+that only when a second application needs it.
 
 ## 6. Flows
 
@@ -343,12 +373,27 @@ credential material.
 - `catalog.yaml`: remove the `admins` block and its comment.
 - Module comment at the top of `admin.rs`.
 
-## 12. Suggested order of work
+## 12. Alternatives considered
+
+- **An existing auth crate.** None found covers invitations, recovery codes and admin
+  management. `oauth2-passkey-axum` is the closest (passkeys, sessions, SQLite, ready-made
+  pages) but is built around self-registration and Google sign-in and brings its own tables and
+  pages. `alibi`, `yauth` and `rustauth-passkey` are broad, young frameworks. A library is used
+  for the WebAuthn ceremony only; the rest is a few tables and forms specific to this app.
+- **Pocket ID.** A self-hosted, passkey-only OIDC provider with user management and one-time
+  setup links. The existing OIDC code could point at it with the issuer made configurable.
+  Rejected because it is a second service to run, back up and expose, and its state would not
+  live in this app's database; it remains the option if writing the least code becomes the
+  priority.
+- **A separate crate.** Rejected for now: one consumer, a single migration chain in `db.rs`, and
+  shared page styling. See §5.1.
+
+## 13. Suggested order of work
 
 1. Add `webauthn-rs`, confirm the Docker image builds and runs (§5), and confirm discoverable
-   registration. Stop and reassess if either fails.
+   registration. If OpenSSL is the problem, evaluate `passki`; otherwise stop and reassess.
 2. Migration V7 and the `db.rs` functions with their tests.
-3. Sessions: the new cookie, the lookup or extractor, logout. Switch every admin handler over
+3. Create `backend/src/auth/` (§5.1). Sessions: the new cookie, the lookup or extractor, logout. Switch every admin handler over
    and move the test helper. OIDC still compiles but is unreachable at this point.
 4. Sign-in ceremony and `/admin/webauthn.js`.
 5. Invitations: CLI, form, acceptance, recovery-code display.
@@ -357,7 +402,7 @@ credential material.
 8. Delete OIDC, the cookie key, and the catalog `admins` list; add the startup errors.
 9. Rate limits, logging, documentation.
 
-## 13. Live rollout
+## 14. Live rollout
 
 1. Deploy to the sandbox first and enroll there (sandbox passkeys are separate from live).
 2. Remove `admins` from the live `catalog.yaml` (it is baked into the image, so this ships with
