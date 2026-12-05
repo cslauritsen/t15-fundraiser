@@ -6,7 +6,7 @@ use t15_fundraiser::{
     admin::AdminOidc,
     auth,
     catalog::Catalog,
-    config::{CatalogPaths, Config},
+    config::{self, CatalogPaths, Config},
     db::{self, Db},
     export,
     ratelimit::RateLimiter,
@@ -15,13 +15,18 @@ use t15_fundraiser::{
 };
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: t15-fundraiser [serve | export | export-annual-fees [--year Y] | check-catalog]
+const USAGE: &str = "usage: t15-fundraiser [serve | export | export-annual-fees [--year Y] | check-catalog |
+                       invite-admin <email> [--name \"Display Name\"]]
 
   serve               run the web server (default)
   export              print paid and needs_review orders as CSV to stdout
   export-annual-fees  print annual camping fee payments (one row per scout) as CSV to stdout;
                       --year limits it to one scouting year, e.g. --year 2026-2027
-  check-catalog       validate catalog.yaml and list its items";
+  check-catalog       validate catalog.yaml and list its items
+  invite-admin        create an admin invitation and print its single-use link (needs only
+                      BASE_URL, DATABASE_PATH, INVITE_TTL_HOURS). Use it for the first admin and
+                      when everyone is locked out; it re-enables a disabled admin. --name sets
+                      the display name (default: the part of the email before the @)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -40,8 +45,47 @@ async fn main() -> Result<()> {
         Some("export") => export().await,
         Some("export-annual-fees") => export_annual_fees(std::env::args().skip(2).collect()).await,
         Some("check-catalog") => check_catalog(),
+        Some("invite-admin") => invite_admin(std::env::args().skip(2).collect()).await,
         Some(_) => bail!("{USAGE}"),
     }
+}
+
+/// `invite-admin <email> [--name N | --name=N]`; the order of the two is free.
+fn parse_invite_admin_args(args: &[String]) -> Result<(String, Option<String>)> {
+    let (mut email, mut name) = (None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--name" {
+            name = Some(it.next().with_context(|| format!("--name needs a value\n{USAGE}"))?.clone());
+        } else if let Some(v) = a.strip_prefix("--name=") {
+            name = Some(v.to_string());
+        } else if a.starts_with("--") || email.is_some() {
+            bail!("{USAGE}");
+        } else {
+            email = Some(a.clone());
+        }
+    }
+    Ok((email.with_context(|| format!("missing <email>\n{USAGE}"))?, name))
+}
+
+/// Opens the database directly like `export`, so it works without the Stripe settings.
+async fn invite_admin(args: Vec<String>) -> Result<()> {
+    let (email, name) = parse_invite_admin_args(&args)?;
+    let base_url = std::env::var("BASE_URL").ok().filter(|v| !v.is_empty()).context("missing required environment variable BASE_URL")?;
+    let base_url = base_url.trim_end_matches('/').to_string();
+    // The link is useless if passkeys cannot work on this origin, so say so now.
+    auth::ceremony::origin_and_rp_id(&base_url).context("BASE_URL is not usable for passkeys")?;
+    let ttl = chrono::Duration::hours(i64::from(config::invite_ttl_hours_from_env()?));
+    let db = Db::open(&Config::database_path_from_env())?;
+    let now = chrono::Utc::now();
+    let created = db.call(move |c| Ok(auth::invite::invite_admin_cli(c, &base_url, ttl, now, &email, name.as_deref()))).await??;
+    if created.reenabled {
+        println!("{} was disabled; they are enabled again.", created.email);
+    }
+    println!("Invitation for {} ({}).", created.display_name, created.email);
+    println!("Open this link to create a passkey (single use, expires {}):", created.expires_at.to_rfc3339());
+    println!("{}", created.link);
+    Ok(())
 }
 
 fn check_catalog() -> Result<()> {
@@ -144,4 +188,23 @@ async fn serve() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_invite_admin_args;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn invite_admin_args() {
+        assert_eq!(parse_invite_admin_args(&args(&["a@x.org"])).unwrap(), ("a@x.org".into(), None));
+        assert_eq!(parse_invite_admin_args(&args(&["a@x.org", "--name", "Al B"])).unwrap().1.as_deref(), Some("Al B"));
+        assert_eq!(parse_invite_admin_args(&args(&["--name=Al", "a@x.org"])).unwrap().0, "a@x.org");
+        for bad in [&[][..], &["--name"], &["a@x.org", "b@x.org"], &["a@x.org", "--bogus"]] {
+            assert!(parse_invite_admin_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
 }
