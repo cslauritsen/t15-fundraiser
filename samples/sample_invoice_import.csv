@@ -1,0 +1,15 @@
+*InvoiceNo,*Customer,*InvoiceDate,*DueDate,Terms,Location,Memo,Item(Product/Service),ItemDescription,ItemQuantity,ItemRate,*ItemAmount,Service Date,Note to customer
+1001,Chris Smith,02/12/2026,01/01/2027,Net 30,,My Memo,Trimming,,1,7,7,02/12/2026,Thanks for your business
+1001,,,,,,,Design,New Garden Design,12,71,852,,
+1001,,,,,,,Trimming,,5,111,555,02/12/2026,
+1001,,,,,,,Gardening,General maintenance,14,11,154,,
+1002,Karuna Ramachandran,01/12/2026,01/12/2026,Due on receipt,,,Trimming,,16,41,656,01/12/2026,
+1002,,,,,,,Soil,Supplies for flower beds,1,54,54,01/12/2026,
+1003,Lynda Higgs,30/11/2026,29/01/2027,Net 60,,,Rocks,,4,47,188,,
+1004,Karuna Ramachandran,02/12/2026,17/12/2026,Net 15,,,Soil,Supplies for hanging pots,1,29,29,02/12/2026,
+1004,,,,,,,Rocks,,5,46,230,02/12/2026,
+1004,,,,,,,Trimming,,15,48,720,,
+,,,,,,,,,,,,,
+All data in this file is for sample purposes only.,,,,,,,,,,,,,
+* Required column,,,,,,,,,,,,,
+NOTE:  You must turn on "Custom transaction numbers" in Accounts and Settings or your invoice numbers will be replaced by standard QuickBooks invoice numbers.,,,,,,,,,,,,,
