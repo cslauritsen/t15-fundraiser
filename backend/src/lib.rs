@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod admin_households;
+pub mod admin_qbo;
 pub mod annual_fee;
 pub mod auth;
 pub mod catalog;
@@ -8,6 +9,7 @@ pub mod db;
 pub mod export;
 pub mod name_match;
 pub mod qbo_csv;
+pub mod qbo_report;
 pub mod ratelimit;
 pub mod stripe;
 pub mod trooptrack;

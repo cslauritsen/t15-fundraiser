@@ -58,6 +58,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/invoices", get(invoices_page).post(invoices_action))
         .route("/admin/invoices.csv", get(invoices_csv))
         .route("/admin/scout-matching", get(matching_page).post(matching_action))
+        .merge(crate::admin_qbo::routes())
 }
 
 /// True for a POST whose `Origin` is some other site. The session cookie is SameSite=Lax, which
@@ -114,6 +115,7 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
                 "<p>Signed in as {} ({}).</p>\
                  <p><a href=\"/admin/account\">Passkeys &amp; sessions</a> | <a href=\"/admin/users\">Admins</a></p>\
                  <p><a href=\"/admin/orders\">View orders report</a></p>\
+                 <p>QuickBooks: <a href=\"/admin/qbo-customers\">customers</a> | <a href=\"/admin/qbo-products\">products</a></p>\
                  <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>\
                  {fees}\
                  {tt}\
