@@ -45,7 +45,7 @@ pub(crate) fn sign_in_page() -> Response {
     let mut resp = plain_page(
         "Admin sign-in",
         "<h1>Admin sign-in</h1>\
-         <p><button type=\"button\" data-passkey-login>Sign in with passkey</button></p>\
+         <p><button class=\"btn-primary\" type=\"button\" data-passkey-login>Sign in with passkey</button></p>\
          <p class=\"alert\" data-passkey-error role=\"alert\"></p>\
          <p><a href=\"/admin/recover\">Use a recovery code</a></p>\
          <script src=\"/admin/webauthn.js\" defer></script>",
@@ -63,7 +63,7 @@ pub(crate) fn step_up_required_response() -> Response {
         "<h1>Confirm it's you</h1>\
          <p>Please confirm it's you with your passkey, then try again.</p>\
          <form method=\"get\" action=\"/admin\" data-step-up>\
-         <button type=\"submit\">Confirm with passkey</button></form>\
+         <button class=\"btn-primary\" type=\"submit\">Confirm with passkey</button></form>\
          <p class=\"alert\" data-passkey-error role=\"alert\"></p>\
          <p><a href=\"/admin\">Back to admin</a></p>\
          <script src=\"/admin/webauthn.js\" defer></script>",

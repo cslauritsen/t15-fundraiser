@@ -376,7 +376,7 @@ async fn invite_page(State(st): State<AppState>, Path(token): Path<String>) -> R
                  A passkey lets you sign in with your fingerprint, face, screen lock or security key; there is no password.</p>\
                  <form data-passkey-register data-start-url=\"/admin/invite/{t}/start\" data-finish-url=\"/admin/invite/{t}/finish\">\
                  <p><label>Name this passkey <input name=\"nickname\" value=\"Passkey\" maxlength=\"40\"></label></p>\
-                 <p><button type=\"submit\">Create passkey</button></p>\
+                 <p><button class=\"btn-primary\" type=\"submit\">Create passkey</button></p>\
                  <p class=\"alert\" data-passkey-error></p></form>\
                  <p>After this you will get recovery codes. Keep them somewhere safe.</p>\
                  <script src=\"/admin/webauthn.js\" defer></script>",
