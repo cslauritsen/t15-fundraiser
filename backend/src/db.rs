@@ -1509,10 +1509,21 @@ pub fn issue_invoice_numbers(conn: &Connection, count: u32, prefix: &str, first_
         return Ok(Vec::new());
     }
     let last: i64 = conn.query_row("SELECT last_number FROM invoice_counter WHERE id = 1", [], |r| r.get(0))?;
-    let first = (last + 1).max(first_number.max(1));
-    let new_last = first + i64::from(count) - 1;
-    conn.execute("UPDATE invoice_counter SET last_number = ?1 WHERE id = 1", [new_last])?;
-    Ok((first..=new_last).map(|n| format!("{prefix}{n}")).collect())
+    let mut n = (last + 1).max(first_number.max(1));
+    // Skip numbers the treasurer already recorded by hand (they exist in QuickBooks too). The
+    // counter moves past skipped values, so they are never offered again either.
+    let mut taken = conn.prepare("SELECT 1 FROM campout_invoices WHERE invoice_number = ?1 COLLATE NOCASE")?;
+    let mut numbers = Vec::with_capacity(count as usize);
+    while numbers.len() < count as usize {
+        let candidate = format!("{prefix}{n}");
+        if !taken.exists([&candidate])? {
+            numbers.push(candidate);
+        }
+        n += 1;
+    }
+    drop(taken);
+    conn.execute("UPDATE invoice_counter SET last_number = ?1 WHERE id = 1", [n - 1])?;
+    Ok(numbers)
 }
 
 /// How a household's billing customer was settled.
@@ -2641,6 +2652,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("HAND-1".to_string(), None, None, None));
+    }
+
+    #[test]
+    fn invoice_numbers_skip_numbers_already_recorded_by_hand() {
+        let mut conn = migrated();
+        conn.execute_batch(
+            "INSERT INTO tt_events (tt_event_id, title, event_type, synced_at) VALUES (1, 'Camp', 'Campout', 'then');",
+        )
+        .unwrap();
+        for (uid, no) in [(7, "C1001"), (8, "c1002"), (9, "C1003"), (10, "C1006")] {
+            add_user(&conn, uid, "Alex", "youth");
+            conn.execute("INSERT INTO tt_attendance VALUES (1, ?1, 'Alex Smith', 'yes', 1)", [uid]).unwrap();
+            assert_eq!(record_campout_invoice(&mut conn, uid, &[1], no, None, "a", "n").unwrap(), 1);
+        }
+        assert_eq!(next_invoice_numbers(&mut conn, 3, "C", 1001).unwrap(), ["C1004", "C1005", "C1007"]);
+        // Skipped values are behind the counter and never come back.
+        assert_eq!(next_invoice_numbers(&mut conn, 1, "C", 1001).unwrap(), ["C1008"]);
     }
 
     #[test]
