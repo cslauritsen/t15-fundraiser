@@ -17,6 +17,8 @@
 //!   GET /admin/members         -> TroopTrack members with campout attendance and the local
 //!                                 active flag; filter by youth/adult and active, sort.
 //!   POST /admin/members        -> mark a member active or inactive.
+//!   GET /admin/households      -> TroopTrack households and their members (see `admin_households`).
+//!   POST /admin/households     -> choose which household bills a scout who is in several.
 //!   GET /admin/invoices        -> youth who attended campouts in a scouting year (`?year=`)
 //!                                 without a paid, linked annual fee, with invoice numbers.
 //!   POST /admin/invoices       -> record an invoice number for checked campouts, or clear one.
@@ -29,7 +31,7 @@
 //! names or emails are sent with `Cache-Control: no-store`.
 
 use crate::auth::{self, AdminSession};
-use crate::{AppState, db, export, name_match, trooptrack};
+use crate::{AppState, admin_households, db, export, name_match, trooptrack};
 use axum::{
     Form, Router,
     extract::{Query, State},
@@ -52,6 +54,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/annual-fees.csv", get(annual_fees_csv))
         .route("/admin/trooptrack", get(trooptrack_page).post(trooptrack_sync))
         .route("/admin/members", get(members_page).post(members_action))
+        .route("/admin/households", get(admin_households::households_page).post(admin_households::households_action))
         .route("/admin/invoices", get(invoices_page).post(invoices_action))
         .route("/admin/invoices.csv", get(invoices_csv))
         .route("/admin/scout-matching", get(matching_page).post(matching_action))
@@ -120,7 +123,8 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
                 html_escape(&display_name),
                 tt = if st.trooptrack.is_some() {
                     "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>\
-                     <p><a href=\"/admin/members\">Members (active or inactive)</a></p>"
+                     <p><a href=\"/admin/members\">Members (active or inactive)</a></p>\
+                     <p><a href=\"/admin/households\">Households (who is billed together)</a></p>"
                 } else {
                     ""
                 },
@@ -536,7 +540,7 @@ struct TtFormValues {
 }
 
 enum TtNotice {
-    Synced { run: db::TtSyncRun, youth: usize, unknown: usize, types_seen: Vec<String> },
+    Synced { run: db::TtSyncRun, youth: usize, unknown: usize, types_seen: Vec<String>, hh: admin_households::HouseholdSyncSummary },
     Error(String),
 }
 
@@ -621,10 +625,21 @@ async fn trooptrack_sync(
     let youth = snap.users.iter().filter(|u| u.kind == db::MemberKind::Youth).count();
     let unknown = snap.users.iter().filter(|u| u.kind == db::MemberKind::Unknown).count();
     let stored_run = run.clone();
-    if let Err(e) = st.db.call(move |c| db::store_tt_snapshot(c, &snap, &stored_run)).await {
-        tracing::error!(email, "trooptrack sync: storing failed: {e:#}");
-        return fail("Fetched from TroopTrack but couldn't save it. Check the server log.", values).await;
-    }
+    let household_data = result.households;
+    let hh = match st
+        .db
+        .call(move |c| {
+            db::store_tt_snapshot(c, &snap, &stored_run)?;
+            admin_households::store_sync_households(c, &household_data, &stored_run.synced_at)
+        })
+        .await
+    {
+        Ok(hh) => hh,
+        Err(e) => {
+            tracing::error!(email, "trooptrack sync: storing failed: {e:#}");
+            return fail("Fetched from TroopTrack but couldn't save it. Check the server log.", values).await;
+        }
+    };
     tracing::info!(
         email,
         users = run.users,
@@ -632,10 +647,13 @@ async fn trooptrack_sync(
         unknown,
         events = run.events,
         attendees = run.attendees,
+        households = hh.households,
+        household_fetches_failed = hh.failed,
+        billing_choices_cleared = hh.cleared_billing,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "trooptrack sync stored"
     );
-    let notice = TtNotice::Synced { run, youth, unknown, types_seen: result.event_types_seen.into_iter().collect() };
+    let notice = TtNotice::Synced { run, youth, unknown, types_seen: result.event_types_seen.into_iter().collect(), hh };
     render_trooptrack(&st, Some(notice), Some(values)).await
 }
 
@@ -692,11 +710,29 @@ fn trooptrack_html(
 
     match notice {
         Some(TtNotice::Error(msg)) => h += &format!("<p class=\"alert\">{}</p>", esc(msg)),
-        Some(TtNotice::Synced { run, youth, unknown, types_seen }) => {
+        Some(TtNotice::Synced { run, youth, unknown, types_seen, hh }) => {
             h += &format!(
                 "<p><strong>Synced.</strong> {} members ({youth} youth), {} events, {} attendees.</p>",
                 run.users, run.events, run.attendees
             );
+            h += &format!(
+                "<p>{} households (<a href=\"/admin/households\">view</a>).</p>",
+                hh.households
+            );
+            if hh.failed > 0 {
+                h += &format!(
+                    "<p class=\"alert\">{} members' household details couldn't be fetched; their households \
+                     from the previous sync were kept. Sync again to retry.</p>",
+                    hh.failed
+                );
+            }
+            if hh.cleared_billing > 0 {
+                h += &format!(
+                    "<p class=\"alert\">{} scouts left the household chosen to bill them, so that choice was removed. \
+                     <a href=\"/admin/households\">Choose again</a>.</p>",
+                    hh.cleared_billing
+                );
+            }
             if *unknown > 0 {
                 h += &format!(
                     "<p class=\"alert\">{unknown} members couldn't be classified as youth or adult; see the list below.</p>"
@@ -736,7 +772,7 @@ fn trooptrack_html(
              <p><label>Event types (comma-separated; blank for all)<br><input name=\"event_types\" size=\"40\" value=\"{}\"></label></p>\
              <p><button type=\"submit\">Sync from TroopTrack</button></p>\
              <p><small>Your TroopTrack password is used once, to sign in for this sync, and is not saved. \
-             Syncing can take a minute.</small></p>\
+             Syncing now also fetches every member's households, so it takes longer: a few minutes.</small></p>\
              </form>",
             esc(&v.username),
             esc(&v.start_on),

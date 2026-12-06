@@ -1378,7 +1378,25 @@ async fn admin_orders_csv_is_sorted_by_date_paid_ascending() {
 
 /// A fake TroopTrack API on a random local port: user "treasurer" / "pw" signs in and gets
 /// token "tok"; every other endpoint requires that token. Returns the base URL.
-async fn fake_trooptrack() -> String {
+///
+/// `GET /v1/users/{id}` answers from `details` (an id that is absent fails with a 500, so a test
+/// can make one user's detail request fail by removing it).
+type TtDetails = Arc<Mutex<std::collections::HashMap<i64, Value>>>;
+
+fn user_detail(households: Value) -> Value {
+    // Carries the fields the app must ignore, to show they don't get in the way.
+    json!({"user": {"money_accounts": [{"balance": "12.00"}], "ranks": [{"name": "Scout"}], "households": households}})
+}
+
+fn default_tt_details() -> TtDetails {
+    let home = json!({"household_id": 10, "name": "Smith Home", "line1": "1 Main St", "line2": "", "city": "Anytown", "state": "OH", "zip_code": "44100"});
+    let other = json!({"household_id": "20", "name": "Smith Other", "line1": "", "line2": "", "city": "", "state": "", "zip_code": ""});
+    Arc::new(Mutex::new(
+        [(7, user_detail(json!([home, other]))), (8, user_detail(json!([home]))), (9, user_detail(json!([])))].into(),
+    ))
+}
+
+async fn fake_trooptrack(details: TtDetails) -> String {
     use axum::{Json, http::HeaderMap, routing::{get, post}};
     fn authed(h: &HeaderMap) -> bool {
         h.get("x-partner-token").is_some_and(|v| v == "partner") && h.get("x-user-token").is_some_and(|v| v == "tok")
@@ -1404,9 +1422,24 @@ async fn fake_trooptrack() -> String {
                 }
                 (StatusCode::OK, Json(json!({"users": [
                     {"user_id": 7, "first_name": "Alex", "last_name": "Smith", "scout": true},
-                    {"user_id": 8, "first_name": "Pat", "last_name": "Smith", "scout": false},
-                    {"user_id": 9, "first_name": "Sam", "last_name": "Doe"}
+                    {"user_id": 8, "first_name": "Pat", "last_name": "Smith", "scout": false, "email": " pat@example.com "},
+                    {"user_id": 9, "first_name": "Sam", "last_name": "Doe", "email": ""}
                 ]})))
+            }),
+        )
+        .route(
+            "/v1/users/{id}",
+            get(move |h: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>| {
+                let details = details.clone();
+                async move {
+                    if !authed(&h) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                    }
+                    match details.lock().unwrap().get(&id) {
+                        Some(v) => (StatusCode::OK, Json(v.clone())),
+                        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "boom"}))),
+                    }
+                }
             }),
         )
         .route(
@@ -1445,7 +1478,11 @@ async fn fake_trooptrack() -> String {
 }
 
 async fn tt_harness() -> Harness {
-    let base_url = fake_trooptrack().await;
+    tt_harness_with(default_tt_details()).await
+}
+
+async fn tt_harness_with(details: TtDetails) -> Harness {
+    let base_url = fake_trooptrack(details).await;
     harness_full(CATALOG, Some(trooptrack::TtConfig { base_url, partner_token: "partner".into() }))
 }
 
@@ -1561,6 +1598,212 @@ async fn trooptrack_sync_refuses_a_foreign_origin() {
     let (s, _) = tt_post(&h, TT_FORM, Some("https://evil.example")).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_none());
+}
+
+// ---- Households -----------------------------------------------------------------------------
+
+/// POST the households form as a signed-in admin; returns status and Location.
+async fn hh_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/households")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(form.to_string())).unwrap()).await.unwrap();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    (resp.status(), loc)
+}
+
+async fn household_ids(h: &Harness, user: i64) -> Vec<i64> {
+    h.db.call(move |c| db::household_ids_of_user(c, user)).await.unwrap()
+}
+
+async fn billing_choice(h: &Harness, user: i64) -> Option<i64> {
+    h.db.call(move |c| db::get_billing_household(c, user)).await.unwrap().map(|b| b.tt_household_id)
+}
+
+#[tokio::test]
+async fn households_sync_stores_households_emails_and_reports_them() {
+    let h = tt_harness().await;
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert!(html.contains("<p>2 households (<a href=\"/admin/households\">view</a>).</p>"), "{html}");
+    assert!(!html.contains("details couldn't be fetched"), "{html}");
+    assert!(html.contains("takes longer"), "{html}");
+
+    assert_eq!(household_ids(&h, 7).await, [10, 20]);
+    assert_eq!(household_ids(&h, 8).await, [10]);
+    assert!(household_ids(&h, 9).await.is_empty());
+    let hs = h.db.call(|c| db::list_households(c)).await.unwrap();
+    assert_eq!(hs.len(), 2);
+    assert_eq!(
+        (hs[0].household.name.as_str(), hs[0].household.line1.as_str(), hs[0].household.zip_code.as_str()),
+        ("Smith Home", "1 Main St", "44100")
+    );
+    assert_eq!(hs[0].member_ids, [7, 8]);
+    assert_eq!(hs[1].household.tt_household_id, 20);
+    let emails: Vec<(i64, Option<String>)> = h
+        .db
+        .call(|c| {
+            c.prepare("SELECT tt_user_id, email FROM tt_users ORDER BY tt_user_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .await
+        .unwrap();
+    assert_eq!(emails, [(7, None), (8, Some("pat@example.com".into())), (9, None)]);
+}
+
+#[tokio::test]
+async fn households_failed_detail_fetch_keeps_old_memberships() {
+    let details = default_tt_details();
+    let h = tt_harness_with(details.clone()).await;
+    tt_post(&h, TT_FORM, None).await;
+
+    {
+        let mut d = details.lock().unwrap();
+        d.remove(&7); // Alex's request now fails.
+        let moved = json!({"household_id": 30, "name": "Smith Move"});
+        d.insert(8, user_detail(json!([moved])));
+    }
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert!(html.contains("1 members' household details couldn't be fetched"), "{html}");
+    assert_eq!(household_ids(&h, 7).await, [10, 20], "failed fetch keeps Alex's households");
+    assert_eq!(household_ids(&h, 8).await, [30], "successful fetch replaces Pat's");
+    // Household 10 still has Alex, so the partial sync doesn't empty it.
+    let hs = h.db.call(|c| db::list_households(c)).await.unwrap();
+    assert_eq!(hs.iter().find(|x| x.household.tt_household_id == 10).unwrap().member_ids, [7]);
+    assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn households_billing_choice_survives_resync_and_is_cleared_when_the_scout_leaves() {
+    let details = default_tt_details();
+    let h = tt_harness_with(details.clone()).await;
+    tt_post(&h, TT_FORM, None).await;
+    let (s, loc) = hh_post(&h, "action=set&tt_user_id=7&tt_household_id=20", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=set#s7"));
+    assert_eq!(billing_choice(&h, 7).await, Some(20));
+
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert_eq!(billing_choice(&h, 7).await, Some(20), "kept while Alex stays in household 20");
+    assert!(!html.contains("so that choice was removed"), "{html}");
+
+    // Alex leaves household 20 in TroopTrack.
+    let home = json!({"household_id": 10, "name": "Smith Home"});
+    details.lock().unwrap().insert(7, user_detail(json!([home])));
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert_eq!(billing_choice(&h, 7).await, None);
+    assert_eq!(household_ids(&h, 7).await, [10]);
+    assert!(html.contains("1 scouts left the household chosen to bill them, so that choice was removed"), "{html}");
+}
+
+#[tokio::test]
+async fn households_page_requires_sign_in() {
+    let h = harness();
+    let (s, headers, _) = admin_get(&h, "/admin/households", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/households")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("action=clear&tt_user_id=7"))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.headers().get("location").unwrap(), "/admin");
+}
+
+#[tokio::test]
+async fn households_page_before_any_sync_says_to_sync() {
+    let h = harness();
+    let (s, headers, html) = admin_get(&h, "/admin/households", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("No households yet"), "{html}");
+}
+
+#[tokio::test]
+async fn households_page_flags_scouts_needing_a_choice_and_scouts_in_no_household() {
+    let h = tt_harness().await;
+    tt_post(&h, TT_FORM, None).await;
+    // A second scout with no household.
+    h.db.call(|c| {
+        c.execute(
+            "INSERT INTO tt_users (tt_user_id, first_name, last_name, member_kind, synced_at) VALUES (11, 'Lone', 'Scout', 'youth', 'x')",
+            [],
+        )
+    })
+    .await
+    .unwrap();
+
+    let (s, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("Scouts in several households (1 need a billing choice)"), "{html}");
+    assert!(html.contains("Alex Smith <span class=\"alert\">(not billed until chosen)"), "{html}");
+    assert!(html.contains("name=\"tt_household_id\" value=\"10\""), "{html}");
+    assert!(html.contains("name=\"tt_household_id\" value=\"20\""), "{html}");
+    assert!(html.contains("Scouts in no household (1)"), "{html}");
+    assert!(html.contains("<li>Lone Scout</li>"), "{html}");
+    assert!(html.contains("Smith Home"), "{html}");
+    assert!(html.contains("Pat Smith <small>adult</small>"), "{html}");
+    assert!(html.contains("(no billing household chosen)"), "{html}");
+
+    hh_post(&h, "action=set&tt_user_id=7&tt_household_id=10", None).await;
+    let (_, _, html) = admin_get(&h, "/admin/households?notice=set", true).await;
+    assert!(html.contains("Saved the billing household."), "{html}");
+    assert!(!html.contains("need a billing choice"), "{html}");
+    assert!(html.contains("<strong>(billed here)</strong>"), "{html}");
+    assert!(html.contains("(billed elsewhere)"), "{html}");
+    assert!(html.contains("value=\"10\" checked"), "{html}");
+    assert!(html.contains("value=\"clear\""), "{html}");
+
+    let (_, _, html) = admin_get(&h, "/admin/households?notice=%3Cscript%3E", true).await;
+    assert!(!html.contains("<script>"), "{html}");
+    let (_, _, admin) = admin_get(&h, "/admin", true).await;
+    assert!(admin.contains("href=\"/admin/households\""), "{admin}");
+}
+
+#[tokio::test]
+async fn households_action_chooses_clears_and_validates() {
+    let h = tt_harness().await;
+    tt_post(&h, TT_FORM, None).await;
+
+    let (s, _) = hh_post(&h, "action=set&tt_user_id=7&tt_household_id=10", Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(billing_choice(&h, 7).await, None);
+
+    let (s, loc) = hh_post(&h, "action=set&tt_user_id=7&tt_household_id=10", Some("https://fundraiser.test")).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=set#s7"));
+    assert_eq!(billing_choice(&h, 7).await, Some(10));
+    let by: String = h
+        .db
+        .call(|c| c.query_row("SELECT chosen_by FROM scout_billing_household WHERE tt_user_id = 7", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(by, ADMIN);
+
+    // Changing it replaces the choice.
+    hh_post(&h, "action=set&tt_user_id=7&tt_household_id=20", None).await;
+    assert_eq!(billing_choice(&h, 7).await, Some(20));
+
+    // A household the scout isn't in, and a scout in only one household.
+    let (_, loc) = hh_post(&h, "action=set&tt_user_id=7&tt_household_id=99", None).await;
+    assert_eq!(loc, "/admin/households?notice=not-member#s7");
+    assert_eq!(billing_choice(&h, 7).await, Some(20));
+    let (_, loc) = hh_post(&h, "action=set&tt_user_id=8&tt_household_id=10", None).await;
+    assert_eq!(loc, "/admin/households?notice=not-needed#s8");
+    assert_eq!(billing_choice(&h, 8).await, None);
+
+    let (_, loc) = hh_post(&h, "action=clear&tt_user_id=7", None).await;
+    assert_eq!(loc, "/admin/households?notice=cleared#s7");
+    assert_eq!(billing_choice(&h, 7).await, None);
+    let (_, loc) = hh_post(&h, "action=clear&tt_user_id=7", None).await;
+    assert_eq!(loc, "/admin/households?notice=not-found#s7");
+
+    assert_eq!(hh_post(&h, "action=bogus&tt_user_id=7", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(hh_post(&h, "action=set&tt_user_id=7", None).await.0, StatusCode::BAD_REQUEST);
 }
 
 // ---- Scout matching -------------------------------------------------------------------------
