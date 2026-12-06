@@ -17,6 +17,8 @@
 //!   GET /admin/members         -> TroopTrack members with campout attendance and the local
 //!                                 active flag; filter by youth/adult and active, sort.
 //!   POST /admin/members        -> mark a member active or inactive.
+//!   GET /admin/households      -> TroopTrack households and their members (see `admin_households`).
+//!   POST /admin/households     -> choose which household bills a scout who is in several.
 //!   GET /admin/invoices        -> youth who attended campouts in a scouting year (`?year=`)
 //!                                 without a paid, linked annual fee, with invoice numbers.
 //!   POST /admin/invoices       -> record an invoice number for checked campouts, or clear one.
@@ -29,7 +31,7 @@
 //! names or emails are sent with `Cache-Control: no-store`.
 
 use crate::auth::{self, AdminSession};
-use crate::{AppState, db, export, name_match, trooptrack};
+use crate::{AppState, admin_households, db, export, name_match, trooptrack};
 use axum::{
     Form, Router,
     extract::{Query, State},
@@ -52,9 +54,13 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/annual-fees.csv", get(annual_fees_csv))
         .route("/admin/trooptrack", get(trooptrack_page).post(trooptrack_sync))
         .route("/admin/members", get(members_page).post(members_action))
+        .route("/admin/households", get(admin_households::households_page).post(admin_households::households_action))
+        .route("/admin/households/link", post(crate::admin_links::link_action))
         .route("/admin/invoices", get(invoices_page).post(invoices_action))
         .route("/admin/invoices.csv", get(invoices_csv))
         .route("/admin/scout-matching", get(matching_page).post(matching_action))
+        .merge(crate::admin_qbo::routes())
+        .merge(crate::admin_export::routes())
 }
 
 /// True for a POST whose `Origin` is some other site. The session cookie is SameSite=Lax, which
@@ -111,6 +117,7 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
                 "<p>Signed in as {} ({}).</p>\
                  <p><a href=\"/admin/account\">Passkeys &amp; sessions</a> | <a href=\"/admin/users\">Admins</a></p>\
                  <p><a href=\"/admin/orders\">View orders report</a></p>\
+                 <p>QuickBooks: <a href=\"/admin/qbo-customers\">customers</a> | <a href=\"/admin/qbo-products\">products</a> | <a href=\"/admin/qbo-export\">invoice export</a></p>\
                  <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>\
                  {fees}\
                  {tt}\
@@ -120,7 +127,8 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
                 html_escape(&display_name),
                 tt = if st.trooptrack.is_some() {
                     "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>\
-                     <p><a href=\"/admin/members\">Members (active or inactive)</a></p>"
+                     <p><a href=\"/admin/members\">Members (active or inactive)</a></p>\
+                     <p><a href=\"/admin/households\">Households (who is billed together)</a></p>"
                 } else {
                     ""
                 },
@@ -278,7 +286,7 @@ fn orders_report_html(rows: &[db::OrderRow], offset: FixedOffset) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Percent-encode a query-string value (scouting years are free text).
-fn query_escape(s: &str) -> String {
+pub(crate) fn query_escape(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
@@ -536,7 +544,7 @@ struct TtFormValues {
 }
 
 enum TtNotice {
-    Synced { run: db::TtSyncRun, youth: usize, unknown: usize, types_seen: Vec<String> },
+    Synced { run: db::TtSyncRun, youth: usize, unknown: usize, types_seen: Vec<String>, hh: admin_households::HouseholdSyncSummary },
     Error(String),
 }
 
@@ -621,10 +629,21 @@ async fn trooptrack_sync(
     let youth = snap.users.iter().filter(|u| u.kind == db::MemberKind::Youth).count();
     let unknown = snap.users.iter().filter(|u| u.kind == db::MemberKind::Unknown).count();
     let stored_run = run.clone();
-    if let Err(e) = st.db.call(move |c| db::store_tt_snapshot(c, &snap, &stored_run)).await {
-        tracing::error!(email, "trooptrack sync: storing failed: {e:#}");
-        return fail("Fetched from TroopTrack but couldn't save it. Check the server log.", values).await;
-    }
+    let household_data = result.households;
+    let hh = match st
+        .db
+        .call(move |c| {
+            db::store_tt_snapshot(c, &snap, &stored_run)?;
+            admin_households::store_sync_households(c, &household_data, &stored_run.synced_at)
+        })
+        .await
+    {
+        Ok(hh) => hh,
+        Err(e) => {
+            tracing::error!(email, "trooptrack sync: storing failed: {e:#}");
+            return fail("Fetched from TroopTrack but couldn't save it. Check the server log.", values).await;
+        }
+    };
     tracing::info!(
         email,
         users = run.users,
@@ -632,10 +651,13 @@ async fn trooptrack_sync(
         unknown,
         events = run.events,
         attendees = run.attendees,
+        households = hh.households,
+        household_fetches_failed = hh.failed,
+        billing_choices_cleared = hh.cleared_billing,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "trooptrack sync stored"
     );
-    let notice = TtNotice::Synced { run, youth, unknown, types_seen: result.event_types_seen.into_iter().collect() };
+    let notice = TtNotice::Synced { run, youth, unknown, types_seen: result.event_types_seen.into_iter().collect(), hh };
     render_trooptrack(&st, Some(notice), Some(values)).await
 }
 
@@ -692,11 +714,29 @@ fn trooptrack_html(
 
     match notice {
         Some(TtNotice::Error(msg)) => h += &format!("<p class=\"alert\">{}</p>", esc(msg)),
-        Some(TtNotice::Synced { run, youth, unknown, types_seen }) => {
+        Some(TtNotice::Synced { run, youth, unknown, types_seen, hh }) => {
             h += &format!(
                 "<p><strong>Synced.</strong> {} members ({youth} youth), {} events, {} attendees.</p>",
                 run.users, run.events, run.attendees
             );
+            h += &format!(
+                "<p>{} households (<a href=\"/admin/households\">view</a>).</p>",
+                hh.households
+            );
+            if hh.failed > 0 {
+                h += &format!(
+                    "<p class=\"alert\">{} members' household details couldn't be fetched; their households \
+                     from the previous sync were kept. Sync again to retry.</p>",
+                    hh.failed
+                );
+            }
+            if hh.cleared_billing > 0 {
+                h += &format!(
+                    "<p class=\"alert\">{} scouts left the household chosen to bill them, so that choice was removed. \
+                     <a href=\"/admin/households\">Choose again</a>.</p>",
+                    hh.cleared_billing
+                );
+            }
             if *unknown > 0 {
                 h += &format!(
                     "<p class=\"alert\">{unknown} members couldn't be classified as youth or adult; see the list below.</p>"
@@ -736,7 +776,7 @@ fn trooptrack_html(
              <p><label>Event types (comma-separated; blank for all)<br><input name=\"event_types\" size=\"40\" value=\"{}\"></label></p>\
              <p><button type=\"submit\">Sync from TroopTrack</button></p>\
              <p><small>Your TroopTrack password is used once, to sign in for this sync, and is not saved. \
-             Syncing can take a minute.</small></p>\
+             Syncing now also fetches every member's households, so it takes longer: a few minutes.</small></p>\
              </form>",
             esc(&v.username),
             esc(&v.start_on),
@@ -825,7 +865,7 @@ struct MatchingForm {
 }
 
 /// The configured scouting year, else the newest with fee rows.
-async fn default_fee_year(st: &AppState) -> String {
+pub(crate) async fn default_fee_year(st: &AppState) -> String {
     if let Some(c) = &st.catalog.annual_fee {
         return c.scouting_year.clone();
     }
@@ -1314,7 +1354,7 @@ fn invoices_notice(code: &str) -> Option<(bool, String)> {
 }
 
 /// The campout rate for `year`: the configured one, if `year` is the configured scouting year.
-fn campout_rate(st: &AppState, year: &str) -> Option<i64> {
+pub(crate) fn campout_rate(st: &AppState, year: &str) -> Option<i64> {
     st.catalog.annual_fee.as_ref().filter(|c| c.scouting_year == year).and_then(|c| c.campout_rate_cents)
 }
 
@@ -1573,12 +1613,15 @@ fn invoices_html(
                     Some(inv) => (
                         money(inv.amount_cents.or(rate)),
                         format!(
-                            "<span title=\"recorded by {} on {}\">{}</span> \
+                            "<span title=\"recorded by {} on {}\">{}</span>{} \
                              <form method=\"post\" action=\"/admin/invoices\" style=\"display:inline\">{}{}{}{}{}\
                              <button type=\"submit\">Clear</button></form>",
                             esc(&inv.recorded_by),
                             local_date(&inv.recorded_at, offset),
                             esc(&inv.invoice_number),
+                            inv.qbo_batch_id
+                                .map(|b| format!(" <small>(<a href=\"/admin/qbo-export?year={}#batch-{b}\">export batch {b}</a>)</small>", query_escape(year)))
+                                .unwrap_or_default(),
                             hidden("action", "clear"),
                             hidden("year", year),
                             hidden("show", show),

@@ -228,6 +228,128 @@ CREATE TABLE admin_recovery_failures (
 CREATE INDEX admin_recovery_failures_email ON admin_recovery_failures(email, failed_at);
 ";
 
+/// Version 8: QuickBooks invoice CSV export (prompts/qbo_invoice_import.prompt.md, section 8).
+/// TroopTrack households and the treasurer's billing choice for scouts in several of them; the
+/// QBO customer and product snapshots (keyed by exact display name, since QBO exports no id;
+/// `missing_since` is the id of the first upload that lacked the row, rows are never deleted);
+/// the confirmed household-to-customer link; a product per campout; export batches with their
+/// stored files; and a one-row invoice number counter that can never go down, so voiding a batch
+/// does not free its numbers.
+const SCHEMA_V8: &str = "
+ALTER TABLE tt_users ADD COLUMN email TEXT;
+CREATE TABLE tt_households (
+    tt_household_id  INTEGER PRIMARY KEY,
+    name             TEXT NOT NULL DEFAULT '',
+    line1            TEXT NOT NULL DEFAULT '',
+    line2            TEXT NOT NULL DEFAULT '',
+    city             TEXT NOT NULL DEFAULT '',
+    state            TEXT NOT NULL DEFAULT '',
+    zip_code         TEXT NOT NULL DEFAULT '',
+    synced_at        TEXT NOT NULL
+);
+CREATE TABLE tt_household_members (
+    tt_household_id  INTEGER NOT NULL REFERENCES tt_households(tt_household_id) ON DELETE CASCADE,
+    tt_user_id       INTEGER NOT NULL REFERENCES tt_users(tt_user_id) ON DELETE CASCADE,
+    PRIMARY KEY (tt_household_id, tt_user_id)
+);
+CREATE INDEX tt_household_members_user ON tt_household_members(tt_user_id);
+CREATE TABLE scout_billing_household (
+    tt_user_id       INTEGER PRIMARY KEY REFERENCES tt_users(tt_user_id) ON DELETE CASCADE,
+    tt_household_id  INTEGER NOT NULL REFERENCES tt_households(tt_household_id) ON DELETE CASCADE,
+    chosen_by        TEXT NOT NULL,
+    chosen_at        TEXT NOT NULL
+);
+CREATE TABLE qbo_customer_uploads (
+    id            INTEGER PRIMARY KEY,
+    uploaded_by   TEXT NOT NULL,
+    uploaded_at   TEXT NOT NULL,
+    report_stamp  TEXT,
+    row_count     INTEGER NOT NULL CHECK (row_count >= 0),
+    sha256        TEXT NOT NULL
+);
+CREATE TABLE qbo_customers (
+    id                INTEGER PRIMARY KEY,
+    display_name      TEXT NOT NULL UNIQUE CHECK (display_name <> ''),
+    emails            TEXT NOT NULL DEFAULT '',
+    full_name         TEXT NOT NULL DEFAULT '',
+    phone             TEXT NOT NULL DEFAULT '',
+    billing_address   TEXT NOT NULL DEFAULT '',
+    first_seen_upload INTEGER NOT NULL REFERENCES qbo_customer_uploads(id),
+    last_seen_upload  INTEGER NOT NULL REFERENCES qbo_customer_uploads(id),
+    missing_since     INTEGER REFERENCES qbo_customer_uploads(id)
+);
+CREATE INDEX qbo_customers_missing ON qbo_customers(missing_since);
+CREATE TABLE household_customers (
+    tt_household_id  INTEGER PRIMARY KEY REFERENCES tt_households(tt_household_id),
+    display_name     TEXT NOT NULL CHECK (display_name <> ''),
+    email_at_link    TEXT NOT NULL DEFAULT '',
+    state            TEXT NOT NULL CHECK (state IN ('linked','new')),
+    confirmed_by     TEXT NOT NULL,
+    confirmed_at     TEXT NOT NULL,
+    members_at_link  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX household_customers_name ON household_customers(display_name);
+CREATE TABLE qbo_product_uploads (
+    id            INTEGER PRIMARY KEY,
+    uploaded_by   TEXT NOT NULL,
+    uploaded_at   TEXT NOT NULL,
+    report_stamp  TEXT,
+    row_count     INTEGER NOT NULL CHECK (row_count >= 0),
+    sha256        TEXT NOT NULL
+);
+CREATE TABLE qbo_products (
+    id                INTEGER PRIMARY KEY,
+    full_name         TEXT NOT NULL UNIQUE CHECK (full_name <> ''),
+    product_type      TEXT NOT NULL DEFAULT '',
+    description       TEXT NOT NULL DEFAULT '',
+    sales_price       TEXT,
+    first_seen_upload INTEGER NOT NULL REFERENCES qbo_product_uploads(id),
+    last_seen_upload  INTEGER NOT NULL REFERENCES qbo_product_uploads(id),
+    missing_since     INTEGER REFERENCES qbo_product_uploads(id)
+);
+CREATE INDEX qbo_products_missing ON qbo_products(missing_since);
+CREATE TABLE campout_products (
+    tt_event_id   INTEGER PRIMARY KEY REFERENCES tt_events(tt_event_id),
+    product_name  TEXT NOT NULL CHECK (product_name <> ''),
+    set_by        TEXT NOT NULL,
+    set_at        TEXT NOT NULL
+);
+CREATE TABLE qbo_export_batches (
+    id             INTEGER PRIMARY KEY,
+    scouting_year  TEXT NOT NULL,
+    invoice_date   TEXT NOT NULL,
+    created_by     TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    voided_by      TEXT,
+    voided_at      TEXT,
+    CHECK ((voided_by IS NULL) = (voided_at IS NULL))
+);
+CREATE TABLE qbo_export_files (
+    batch_id       INTEGER NOT NULL REFERENCES qbo_export_batches(id),
+    seq            INTEGER NOT NULL CHECK (seq >= 1),
+    kind           TEXT NOT NULL CHECK (kind IN ('existing','new')),
+    filename       TEXT NOT NULL,
+    body           TEXT NOT NULL,
+    invoice_count  INTEGER NOT NULL CHECK (invoice_count >= 0),
+    total_cents    INTEGER NOT NULL CHECK (total_cents >= 0),
+    PRIMARY KEY (batch_id, seq)
+);
+ALTER TABLE campout_invoices ADD COLUMN qbo_batch_id INTEGER REFERENCES qbo_export_batches(id);
+ALTER TABLE campout_invoices ADD COLUMN qbo_customer TEXT;
+ALTER TABLE campout_invoices ADD COLUMN qbo_product TEXT;
+CREATE INDEX campout_invoices_batch ON campout_invoices(qbo_batch_id);
+CREATE TABLE invoice_counter (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    last_number  INTEGER NOT NULL CHECK (last_number >= 0)
+);
+INSERT INTO invoice_counter (id, last_number) VALUES (1, 0);
+CREATE TRIGGER invoice_counter_never_decreases BEFORE UPDATE ON invoice_counter
+WHEN NEW.last_number < OLD.last_number
+BEGIN SELECT RAISE(ABORT, 'invoice counter cannot decrease'); END;
+CREATE TRIGGER invoice_counter_keep_row BEFORE DELETE ON invoice_counter
+BEGIN SELECT RAISE(ABORT, 'invoice counter row cannot be deleted'); END;
+";
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -250,6 +372,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 7 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"))?;
+    }
+    if version < 8 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"))?;
     }
     Ok(())
 }
@@ -917,6 +1042,8 @@ pub struct CampoutInvoice {
     pub amount_cents: Option<i64>,
     pub recorded_by: String,
     pub recorded_at: String,
+    /// The QBO export batch that generated this invoice number; None when recorded by hand.
+    pub qbo_batch_id: Option<i64>,
 }
 
 /// One campout a youth member attended, in a year they have no paid annual fee linked.
@@ -941,7 +1068,7 @@ pub fn billable_campouts(conn: &Connection, year: &str, start_on: &str, end_on: 
                 EXISTS(SELECT 1 FROM scout_links l JOIN annual_fees f ON f.id = l.annual_fee_id
                        WHERE l.tt_user_id = u.tt_user_id AND f.scouting_year = ?1 AND f.status = 'needs_review'),
                 e.tt_event_id, e.title, e.activity_at,
-                i.invoice_number, i.amount_cents, i.recorded_by, i.recorded_at
+                i.invoice_number, i.amount_cents, i.recorded_by, i.recorded_at, i.qbo_batch_id
          FROM tt_attendance a
          JOIN tt_users u ON u.tt_user_id = a.tt_user_id AND u.member_kind = 'youth'
          JOIN tt_events e ON e.tt_event_id = a.tt_event_id
@@ -959,6 +1086,7 @@ pub fn billable_campouts(conn: &Connection, year: &str, start_on: &str, end_on: 
                 amount_cents: r.get(10)?,
                 recorded_by: r.get(11)?,
                 recorded_at: r.get(12)?,
+                qbo_batch_id: r.get(13)?,
             }),
             None => None,
         };
@@ -994,7 +1122,8 @@ pub fn record_campout_invoice(
              SELECT ?1, ?2, ?3, ?4, ?5, ?6
              WHERE EXISTS(SELECT 1 FROM tt_attendance WHERE tt_event_id = ?1 AND tt_user_id = ?2 AND attended = 1)
              ON CONFLICT (tt_event_id, tt_user_id) DO UPDATE SET invoice_number = excluded.invoice_number,
-                 amount_cents = excluded.amount_cents, recorded_by = excluded.recorded_by, recorded_at = excluded.recorded_at",
+                 amount_cents = excluded.amount_cents, recorded_by = excluded.recorded_by, recorded_at = excluded.recorded_at,
+                 qbo_batch_id = NULL, qbo_customer = NULL, qbo_product = NULL",
             params![id, tt_user_id, invoice_number, amount_cents, by, now],
         )?;
     }
@@ -1218,6 +1347,723 @@ pub fn store_suggestions(conn: &mut Connection, suggestions: &[Suggestion], now:
     Ok(n)
 }
 
+// ---------------------------------------------------------------------------------------------
+// QuickBooks invoice export (prompts/qbo_invoice_import.prompt.md)
+// ---------------------------------------------------------------------------------------------
+
+/// A TroopTrack household as the sync sees it. Address fields are often empty strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtHousehold {
+    pub tt_household_id: i64,
+    pub name: String,
+    pub line1: String,
+    pub line2: String,
+    pub city: String,
+    pub state: String,
+    pub zip_code: String,
+}
+
+/// What `replace_household_memberships` changed beyond the memberships themselves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MembershipUpdate {
+    /// The scout's billing-household choice pointed at a household they are no longer in, so it
+    /// was removed (the caller flags this to the treasurer).
+    pub cleared_billing_choice: bool,
+}
+
+/// Set the TroopTrack email shown as matching evidence (None clears it). False if no such user.
+pub fn set_tt_user_email(conn: &Connection, tt_user_id: i64, email: Option<&str>) -> rusqlite::Result<bool> {
+    Ok(conn.execute("UPDATE tt_users SET email = ?2 WHERE tt_user_id = ?1", params![tt_user_id, email])? == 1)
+}
+
+/// Replace one user's household memberships with `households` (their full current list, empty
+/// for none), upserting each household's name and address. Call it only for users whose detail
+/// was fetched successfully, so a failed fetch keeps the old memberships. Households left with
+/// no members stay in the table. A billing choice for a household the user has left is removed.
+/// The user must already exist in `tt_users`.
+pub fn replace_household_memberships(
+    conn: &mut Connection,
+    tt_user_id: i64,
+    households: &[TtHousehold],
+    now: &str,
+) -> rusqlite::Result<MembershipUpdate> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM tt_household_members WHERE tt_user_id = ?1", [tt_user_id])?;
+    for h in households {
+        tx.execute(
+            "INSERT INTO tt_households (tt_household_id, name, line1, line2, city, state, zip_code, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (tt_household_id) DO UPDATE SET name = excluded.name, line1 = excluded.line1,
+                 line2 = excluded.line2, city = excluded.city, state = excluded.state,
+                 zip_code = excluded.zip_code, synced_at = excluded.synced_at",
+            params![h.tt_household_id, h.name, h.line1, h.line2, h.city, h.state, h.zip_code, now],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO tt_household_members (tt_household_id, tt_user_id) VALUES (?1, ?2)",
+            params![h.tt_household_id, tt_user_id],
+        )?;
+    }
+    let cleared = tx.execute(
+        "DELETE FROM scout_billing_household WHERE tt_user_id = ?1
+           AND tt_household_id NOT IN (SELECT tt_household_id FROM tt_household_members WHERE tt_user_id = ?1)",
+        [tt_user_id],
+    )? > 0;
+    tx.commit()?;
+    Ok(MembershipUpdate { cleared_billing_choice: cleared })
+}
+
+/// A household's stored record and the ids of its members, by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseholdMembers {
+    pub household: TtHousehold,
+    pub member_ids: Vec<i64>,
+}
+
+/// Every stored household with its member ids, by household id.
+pub fn list_households(conn: &Connection) -> rusqlite::Result<Vec<HouseholdMembers>> {
+    let mut out: Vec<HouseholdMembers> = conn
+        .prepare("SELECT tt_household_id, name, line1, line2, city, state, zip_code FROM tt_households ORDER BY tt_household_id")?
+        .query_map([], |r| {
+            Ok(HouseholdMembers {
+                household: TtHousehold {
+                    tt_household_id: r.get(0)?,
+                    name: r.get(1)?,
+                    line1: r.get(2)?,
+                    line2: r.get(3)?,
+                    city: r.get(4)?,
+                    state: r.get(5)?,
+                    zip_code: r.get(6)?,
+                },
+                member_ids: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = conn.prepare("SELECT tt_household_id, tt_user_id FROM tt_household_members ORDER BY tt_household_id, tt_user_id")?;
+    let pairs = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (hid, uid) in pairs {
+        if let Some(h) = out.iter_mut().find(|h| h.household.tt_household_id == hid) {
+            h.member_ids.push(uid);
+        }
+    }
+    Ok(out)
+}
+
+/// The household ids a user belongs to, ascending.
+pub fn household_ids_of_user(conn: &Connection, tt_user_id: i64) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare("SELECT tt_household_id FROM tt_household_members WHERE tt_user_id = ?1 ORDER BY tt_household_id")?
+        .query_map([tt_user_id], |r| r.get(0))?
+        .collect()
+}
+
+/// The treasurer's choice of which household bills a scout who is in several.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BillingChoice {
+    pub tt_user_id: i64,
+    pub tt_household_id: i64,
+    pub chosen_by: String,
+    pub chosen_at: String,
+}
+
+pub fn get_billing_household(conn: &Connection, tt_user_id: i64) -> rusqlite::Result<Option<BillingChoice>> {
+    conn.query_row(
+        "SELECT tt_user_id, tt_household_id, chosen_by, chosen_at FROM scout_billing_household WHERE tt_user_id = ?1",
+        [tt_user_id],
+        |r| Ok(BillingChoice { tt_user_id: r.get(0)?, tt_household_id: r.get(1)?, chosen_by: r.get(2)?, chosen_at: r.get(3)? }),
+    )
+    .optional()
+}
+
+/// Choose the billing household for a scout. Only a household the scout is a member of is
+/// accepted; false (nothing stored) otherwise.
+pub fn set_billing_household(conn: &Connection, tt_user_id: i64, tt_household_id: i64, by: &str, now: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "INSERT INTO scout_billing_household (tt_user_id, tt_household_id, chosen_by, chosen_at)
+         SELECT ?1, ?2, ?3, ?4
+         WHERE EXISTS(SELECT 1 FROM tt_household_members WHERE tt_user_id = ?1 AND tt_household_id = ?2)
+         ON CONFLICT (tt_user_id) DO UPDATE SET tt_household_id = excluded.tt_household_id,
+             chosen_by = excluded.chosen_by, chosen_at = excluded.chosen_at",
+        params![tt_user_id, tt_household_id, by, now],
+    )? == 1)
+}
+
+pub fn clear_billing_household(conn: &Connection, tt_user_id: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM scout_billing_household WHERE tt_user_id = ?1", [tt_user_id])? == 1)
+}
+
+/// Issue `count` consecutive invoice numbers (prefix plus sequence) in one transaction. The
+/// counter holds the highest number ever issued and never decreases, so numbers of voided
+/// batches are not reused. The first number ever issued is `first_number`; later, one more than
+/// the highest issued (a larger `first_number` configured later does jump ahead). Callers that
+/// must issue numbers inside a larger transaction should do so on a `Transaction` and call
+/// [`issue_invoice_numbers`].
+pub fn next_invoice_numbers(conn: &mut Connection, count: u32, prefix: &str, first_number: i64) -> rusqlite::Result<Vec<String>> {
+    let tx = conn.transaction()?;
+    let numbers = issue_invoice_numbers(&tx, count, prefix, first_number)?;
+    tx.commit()?;
+    Ok(numbers)
+}
+
+/// [`next_invoice_numbers`] without its own transaction: atomic only as part of the caller's.
+pub fn issue_invoice_numbers(conn: &Connection, count: u32, prefix: &str, first_number: i64) -> rusqlite::Result<Vec<String>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let last: i64 = conn.query_row("SELECT last_number FROM invoice_counter WHERE id = 1", [], |r| r.get(0))?;
+    let mut n = (last + 1).max(first_number.max(1));
+    // Skip numbers the treasurer already recorded by hand (they exist in QuickBooks too). The
+    // counter moves past skipped values, so they are never offered again either.
+    let mut taken = conn.prepare("SELECT 1 FROM campout_invoices WHERE invoice_number = ?1 COLLATE NOCASE")?;
+    let mut numbers = Vec::with_capacity(count as usize);
+    while numbers.len() < count as usize {
+        let candidate = format!("{prefix}{n}");
+        if !taken.exists([&candidate])? {
+            numbers.push(candidate);
+        }
+        n += 1;
+    }
+    drop(taken);
+    conn.execute("UPDATE invoice_counter SET last_number = ?1 WHERE id = 1", [n - 1])?;
+    Ok(numbers)
+}
+
+/// How a household's billing customer was settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// The treasurer confirmed an existing QBO customer.
+    Linked,
+    /// The treasurer chose to have QBO create a customer with this display name.
+    New,
+}
+
+impl LinkState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkState::Linked => "linked",
+            LinkState::New => "new",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        if s == "new" { LinkState::New } else { LinkState::Linked }
+    }
+}
+
+/// The confirmed customer for a household. "Broken" (linked customer missing from the latest
+/// snapshot) is derived by comparing with `qbo_customers`, not stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseholdCustomer {
+    pub tt_household_id: i64,
+    /// The QBO display name, verbatim.
+    pub display_name: String,
+    /// The customer's email cell when linked: the secondary key for rename detection.
+    pub email_at_link: String,
+    pub state: LinkState,
+    pub confirmed_by: String,
+    pub confirmed_at: String,
+    /// The household's member ids at confirmation, ascending and comma-separated.
+    pub members_at_link: String,
+}
+
+fn row_to_household_customer(r: &rusqlite::Row) -> rusqlite::Result<HouseholdCustomer> {
+    Ok(HouseholdCustomer {
+        tt_household_id: r.get(0)?,
+        display_name: r.get(1)?,
+        email_at_link: r.get(2)?,
+        state: LinkState::parse(&r.get::<_, String>(3)?),
+        confirmed_by: r.get(4)?,
+        confirmed_at: r.get(5)?,
+        members_at_link: r.get(6)?,
+    })
+}
+
+const HOUSEHOLD_CUSTOMER_COLS: &str =
+    "tt_household_id, display_name, email_at_link, state, confirmed_by, confirmed_at, members_at_link";
+
+pub fn get_household_customer(conn: &Connection, tt_household_id: i64) -> rusqlite::Result<Option<HouseholdCustomer>> {
+    conn.query_row(
+        &format!("SELECT {HOUSEHOLD_CUSTOMER_COLS} FROM household_customers WHERE tt_household_id = ?1"),
+        [tt_household_id],
+        row_to_household_customer,
+    )
+    .optional()
+}
+
+pub fn list_household_customers(conn: &Connection) -> rusqlite::Result<Vec<HouseholdCustomer>> {
+    conn.prepare(&format!("SELECT {HOUSEHOLD_CUSTOMER_COLS} FROM household_customers ORDER BY tt_household_id"))?
+        .query_map([], row_to_household_customer)?
+        .collect()
+}
+
+/// Store (replace) a household's customer. The household must exist in `tt_households`.
+pub fn set_household_customer(conn: &Connection, c: &HouseholdCustomer) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO household_customers
+             (tt_household_id, display_name, email_at_link, state, confirmed_by, confirmed_at, members_at_link)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (tt_household_id) DO UPDATE SET display_name = excluded.display_name,
+             email_at_link = excluded.email_at_link, state = excluded.state, confirmed_by = excluded.confirmed_by,
+             confirmed_at = excluded.confirmed_at, members_at_link = excluded.members_at_link",
+        params![c.tt_household_id, c.display_name, c.email_at_link, c.state.as_str(), c.confirmed_by, c.confirmed_at, c.members_at_link],
+    )?;
+    Ok(())
+}
+
+/// Remove a household's customer (unlink). False if it had none. Exported invoices are untouched.
+pub fn clear_household_customer(conn: &Connection, tt_household_id: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM household_customers WHERE tt_household_id = ?1", [tt_household_id])? == 1)
+}
+
+/// The households whose customer has exactly this display name.
+pub fn households_with_customer(conn: &Connection, display_name: &str) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare("SELECT tt_household_id FROM household_customers WHERE display_name = ?1 ORDER BY tt_household_id")?
+        .query_map([display_name], |r| r.get(0))?
+        .collect()
+}
+
+/// A household's billing-customer status (plan section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkStatus {
+    Unlinked,
+    /// Confirmed customer, present in the latest snapshot.
+    Linked,
+    /// The treasurer chose to have QBO create a customer; not seen in a snapshot yet.
+    New,
+    /// Linked, but the customer is missing from the latest snapshot or no longer exists.
+    Broken,
+}
+
+impl LinkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkStatus::Unlinked => "unlinked",
+            LinkStatus::Linked => "linked",
+            LinkStatus::New => "new",
+            LinkStatus::Broken => "broken",
+        }
+    }
+}
+
+/// Status from the stored link and the snapshot row with the link's display name (if any).
+pub fn link_status(link: Option<&HouseholdCustomer>, customer: Option<&QboCustomer>) -> LinkStatus {
+    match link {
+        None => LinkStatus::Unlinked,
+        Some(l) if l.state == LinkState::New => LinkStatus::New,
+        Some(_) => match customer {
+            Some(c) if c.missing_since.is_none() => LinkStatus::Linked,
+            _ => LinkStatus::Broken,
+        },
+    }
+}
+
+/// Whether the invoice import should find the customer already in QBO or create it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomerKind {
+    /// Goes in the "existing customers" file.
+    Existing,
+    /// Goes in the separate "add new customers" file.
+    New,
+}
+
+/// Why a household can't be exported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotExportable {
+    /// No customer decision yet (or the household is unknown).
+    Unlinked,
+    /// Linked customer is missing from the latest snapshot (or there is no snapshot).
+    Broken,
+}
+
+/// The one question the export asks: under which customer name, and of which kind, is this
+/// household billed? A `New` household whose exact name is already present in the latest
+/// snapshot (the upload hook should have promoted it) is reported as `Existing`, so a duplicate
+/// customer can't be created. A "membership changed" flag does not block export.
+pub fn exportable_customer(
+    conn: &Connection,
+    tt_household_id: i64,
+) -> rusqlite::Result<Result<(String, CustomerKind), NotExportable>> {
+    let Some(link) = get_household_customer(conn, tt_household_id)? else {
+        return Ok(Err(NotExportable::Unlinked));
+    };
+    let customer = get_qbo_customer(conn, &link.display_name)?;
+    let present = customer.as_ref().is_some_and(|c| c.missing_since.is_none());
+    Ok(match (link_status(Some(&link), customer.as_ref()), present) {
+        (LinkStatus::Linked, _) | (LinkStatus::New, true) => Ok((link.display_name, CustomerKind::Existing)),
+        (LinkStatus::New, false) => Ok((link.display_name, CustomerKind::New)),
+        _ => Err(NotExportable::Broken),
+    })
+}
+
+/// The one automatic link transition: households in state `new` whose exact display name now
+/// appears in the latest snapshot become `linked` (confirmed_by/at and members_at_link are kept;
+/// `email_at_link` takes the customer's email cell). Returns the household ids promoted.
+pub fn promote_new_households(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    let ids: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT h.tt_household_id, c.emails FROM household_customers h
+             JOIN qbo_customers c ON c.display_name = h.display_name AND c.missing_since IS NULL
+             WHERE h.state = 'new' ORDER BY h.tt_household_id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, emails) in &ids {
+        conn.execute(
+            "UPDATE household_customers SET state = 'linked', email_at_link = ?2 WHERE tt_household_id = ?1",
+            params![id, emails],
+        )?;
+    }
+    Ok(ids.into_iter().map(|(id, _)| id).collect())
+}
+
+/// TroopTrack email per user id, for users that have a non-empty one.
+pub fn tt_user_emails(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i64, String>> {
+    conn.prepare("SELECT tt_user_id, email FROM tt_users WHERE email IS NOT NULL AND TRIM(email) <> ''")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// The product the treasurer picked for a campout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CampoutProduct {
+    pub tt_event_id: i64,
+    /// The QBO product name, verbatim.
+    pub product_name: String,
+    pub set_by: String,
+    pub set_at: String,
+}
+
+pub fn get_campout_product(conn: &Connection, tt_event_id: i64) -> rusqlite::Result<Option<CampoutProduct>> {
+    conn.query_row(
+        "SELECT tt_event_id, product_name, set_by, set_at FROM campout_products WHERE tt_event_id = ?1",
+        [tt_event_id],
+        |r| Ok(CampoutProduct { tt_event_id: r.get(0)?, product_name: r.get(1)?, set_by: r.get(2)?, set_at: r.get(3)? }),
+    )
+    .optional()
+}
+
+pub fn list_campout_products(conn: &Connection) -> rusqlite::Result<Vec<CampoutProduct>> {
+    conn.prepare("SELECT tt_event_id, product_name, set_by, set_at FROM campout_products ORDER BY tt_event_id")?
+        .query_map([], |r| Ok(CampoutProduct { tt_event_id: r.get(0)?, product_name: r.get(1)?, set_by: r.get(2)?, set_at: r.get(3)? }))?
+        .collect()
+}
+
+/// Set (replace) a campout's product. The event must exist in `tt_events`.
+pub fn set_campout_product(conn: &Connection, tt_event_id: i64, product_name: &str, by: &str, now: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO campout_products (tt_event_id, product_name, set_by, set_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (tt_event_id) DO UPDATE SET product_name = excluded.product_name,
+             set_by = excluded.set_by, set_at = excluded.set_at",
+        params![tt_event_id, product_name, by, now],
+    )?;
+    Ok(())
+}
+
+pub fn clear_campout_product(conn: &Connection, tt_event_id: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM campout_products WHERE tt_event_id = ?1", [tt_event_id])? == 1)
+}
+
+/// The record of one snapshot upload (customers or products). `sha256` is of the uploaded file;
+/// the file itself is never stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadRecord {
+    pub uploaded_by: String,
+    pub uploaded_at: String,
+    /// The report's own timestamp footer, when it has one.
+    pub report_stamp: Option<String>,
+    pub sha256: String,
+}
+
+/// A stored upload with its id and the number of rows it held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredUpload {
+    pub id: i64,
+    pub record: UploadRecord,
+    pub row_count: i64,
+}
+
+fn latest_upload(conn: &Connection, table: &str) -> rusqlite::Result<Option<StoredUpload>> {
+    conn.query_row(
+        &format!("SELECT id, uploaded_by, uploaded_at, report_stamp, sha256, row_count FROM {table} ORDER BY id DESC LIMIT 1"),
+        [],
+        |r| {
+            Ok(StoredUpload {
+                id: r.get(0)?,
+                record: UploadRecord { uploaded_by: r.get(1)?, uploaded_at: r.get(2)?, report_stamp: r.get(3)?, sha256: r.get(4)? },
+                row_count: r.get(5)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn insert_upload(tx: &rusqlite::Transaction, table: &str, up: &UploadRecord, row_count: usize) -> rusqlite::Result<i64> {
+    tx.execute(
+        &format!("INSERT INTO {table} (uploaded_by, uploaded_at, report_stamp, row_count, sha256) VALUES (?1, ?2, ?3, ?4, ?5)"),
+        params![up.uploaded_by, up.uploaded_at, up.report_stamp, row_count as i64, up.sha256],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// Mark rows of `table` that the upload did not contain as missing and return their ids.
+/// Rows already missing keep their original `missing_since`.
+fn mark_unseen_missing(tx: &rusqlite::Transaction, table: &str, upload_id: i64) -> rusqlite::Result<Vec<i64>> {
+    let ids: Vec<i64> = tx
+        .prepare(&format!("SELECT id FROM {table} WHERE last_seen_upload <> ?1 AND missing_since IS NULL ORDER BY id"))?
+        .query_map([upload_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute(
+        &format!("UPDATE {table} SET missing_since = ?1 WHERE last_seen_upload <> ?1 AND missing_since IS NULL"),
+        [upload_id],
+    )?;
+    Ok(ids)
+}
+
+/// What an upload changed. `gone` rows were present before and absent now (now marked missing);
+/// `returned` rows were missing and are present again; `added` rows are new names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotDiff<T> {
+    pub upload_id: i64,
+    pub added: Vec<T>,
+    pub gone: Vec<T>,
+    pub returned: Vec<T>,
+}
+
+/// One row of a parsed QBO customer export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QboCustomerRow {
+    /// Verbatim; the only key QBO gives us.
+    pub display_name: String,
+    /// The email cell as exported (may hold several comma-separated addresses).
+    pub emails: String,
+    pub full_name: String,
+    pub phone: String,
+    pub billing_address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QboCustomer {
+    pub id: i64,
+    pub display_name: String,
+    pub emails: String,
+    pub full_name: String,
+    pub phone: String,
+    pub billing_address: String,
+    pub first_seen_upload: i64,
+    pub last_seen_upload: i64,
+    /// Id of the first upload that lacked this customer; None while present.
+    pub missing_since: Option<i64>,
+}
+
+const QBO_CUSTOMER_COLS: &str =
+    "id, display_name, emails, full_name, phone, billing_address, first_seen_upload, last_seen_upload, missing_since";
+
+fn row_to_qbo_customer(r: &rusqlite::Row) -> rusqlite::Result<QboCustomer> {
+    Ok(QboCustomer {
+        id: r.get(0)?,
+        display_name: r.get(1)?,
+        emails: r.get(2)?,
+        full_name: r.get(3)?,
+        phone: r.get(4)?,
+        billing_address: r.get(5)?,
+        first_seen_upload: r.get(6)?,
+        last_seen_upload: r.get(7)?,
+        missing_since: r.get(8)?,
+    })
+}
+
+fn qbo_customers_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<QboCustomer>> {
+    ids.iter()
+        .map(|id| conn.query_row(&format!("SELECT {QBO_CUSTOMER_COLS} FROM qbo_customers WHERE id = ?1"), [id], row_to_qbo_customer))
+        .collect()
+}
+
+/// Apply a parsed customer export in one transaction: record the upload, upsert every row by
+/// exact display name (updating its details and clearing `missing_since`), and mark customers
+/// absent from `rows` as missing. Nothing is deleted. `rows` must not repeat a display name
+/// (the parser rejects that); if one does, the last wins and it is reported once.
+pub fn upsert_qbo_customers(
+    conn: &mut Connection,
+    rows: &[QboCustomerRow],
+    up: &UploadRecord,
+) -> rusqlite::Result<SnapshotDiff<QboCustomer>> {
+    let tx = conn.transaction()?;
+    let upload_id = insert_upload(&tx, "qbo_customer_uploads", up, rows.len())?;
+    let (mut added, mut returned) = (Vec::new(), Vec::new());
+    for row in rows {
+        let existing: Option<(i64, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT id, missing_since, last_seen_upload FROM qbo_customers WHERE display_name = ?1",
+                [&row.display_name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match existing {
+            Some((id, missing, last_seen)) => {
+                if missing.is_some() && last_seen != upload_id {
+                    returned.push(id);
+                }
+                tx.execute(
+                    "UPDATE qbo_customers SET emails = ?2, full_name = ?3, phone = ?4, billing_address = ?5,
+                         last_seen_upload = ?6, missing_since = NULL WHERE id = ?1",
+                    params![id, row.emails, row.full_name, row.phone, row.billing_address, upload_id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO qbo_customers (display_name, emails, full_name, phone, billing_address, first_seen_upload, last_seen_upload)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![row.display_name, row.emails, row.full_name, row.phone, row.billing_address, upload_id],
+                )?;
+                added.push(tx.last_insert_rowid());
+            }
+        }
+    }
+    let gone = mark_unseen_missing(&tx, "qbo_customers", upload_id)?;
+    tx.commit()?;
+    Ok(SnapshotDiff {
+        upload_id,
+        added: qbo_customers_by_ids(conn, &added)?,
+        gone: qbo_customers_by_ids(conn, &gone)?,
+        returned: qbo_customers_by_ids(conn, &returned)?,
+    })
+}
+
+pub fn latest_qbo_customer_upload(conn: &Connection) -> rusqlite::Result<Option<StoredUpload>> {
+    latest_upload(conn, "qbo_customer_uploads")
+}
+
+/// Every customer ever seen, by display name (byte order); check `missing_since` for presence.
+pub fn list_qbo_customers(conn: &Connection) -> rusqlite::Result<Vec<QboCustomer>> {
+    conn.prepare(&format!("SELECT {QBO_CUSTOMER_COLS} FROM qbo_customers ORDER BY display_name"))?
+        .query_map([], row_to_qbo_customer)?
+        .collect()
+}
+
+/// Exact, case-sensitive lookup by display name.
+pub fn get_qbo_customer(conn: &Connection, display_name: &str) -> rusqlite::Result<Option<QboCustomer>> {
+    conn.query_row(
+        &format!("SELECT {QBO_CUSTOMER_COLS} FROM qbo_customers WHERE display_name = ?1"),
+        [display_name],
+        row_to_qbo_customer,
+    )
+    .optional()
+}
+
+/// One row of a parsed QBO product/service list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QboProductRow {
+    /// `Product/Service full name`, byte for byte (may have surrounding spaces or a `:`).
+    pub full_name: String,
+    /// `Service`, `Non-inventory`, ...
+    pub product_type: String,
+    pub description: String,
+    /// The list price as exported; informational only.
+    pub sales_price: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QboProduct {
+    pub id: i64,
+    pub full_name: String,
+    pub product_type: String,
+    pub description: String,
+    pub sales_price: Option<String>,
+    pub first_seen_upload: i64,
+    pub last_seen_upload: i64,
+    /// Id of the first upload that lacked this product; None while present.
+    pub missing_since: Option<i64>,
+}
+
+const QBO_PRODUCT_COLS: &str =
+    "id, full_name, product_type, description, sales_price, first_seen_upload, last_seen_upload, missing_since";
+
+fn row_to_qbo_product(r: &rusqlite::Row) -> rusqlite::Result<QboProduct> {
+    Ok(QboProduct {
+        id: r.get(0)?,
+        full_name: r.get(1)?,
+        product_type: r.get(2)?,
+        description: r.get(3)?,
+        sales_price: r.get(4)?,
+        first_seen_upload: r.get(5)?,
+        last_seen_upload: r.get(6)?,
+        missing_since: r.get(7)?,
+    })
+}
+
+fn qbo_products_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<QboProduct>> {
+    ids.iter()
+        .map(|id| conn.query_row(&format!("SELECT {QBO_PRODUCT_COLS} FROM qbo_products WHERE id = ?1"), [id], row_to_qbo_product))
+        .collect()
+}
+
+/// Product counterpart of [`upsert_qbo_customers`], keyed by the exact full name.
+pub fn upsert_qbo_products(
+    conn: &mut Connection,
+    rows: &[QboProductRow],
+    up: &UploadRecord,
+) -> rusqlite::Result<SnapshotDiff<QboProduct>> {
+    let tx = conn.transaction()?;
+    let upload_id = insert_upload(&tx, "qbo_product_uploads", up, rows.len())?;
+    let (mut added, mut returned) = (Vec::new(), Vec::new());
+    for row in rows {
+        let existing: Option<(i64, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT id, missing_since, last_seen_upload FROM qbo_products WHERE full_name = ?1",
+                [&row.full_name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match existing {
+            Some((id, missing, last_seen)) => {
+                if missing.is_some() && last_seen != upload_id {
+                    returned.push(id);
+                }
+                tx.execute(
+                    "UPDATE qbo_products SET product_type = ?2, description = ?3, sales_price = ?4,
+                         last_seen_upload = ?5, missing_since = NULL WHERE id = ?1",
+                    params![id, row.product_type, row.description, row.sales_price, upload_id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO qbo_products (full_name, product_type, description, sales_price, first_seen_upload, last_seen_upload)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![row.full_name, row.product_type, row.description, row.sales_price, upload_id],
+                )?;
+                added.push(tx.last_insert_rowid());
+            }
+        }
+    }
+    let gone = mark_unseen_missing(&tx, "qbo_products", upload_id)?;
+    tx.commit()?;
+    Ok(SnapshotDiff {
+        upload_id,
+        added: qbo_products_by_ids(conn, &added)?,
+        gone: qbo_products_by_ids(conn, &gone)?,
+        returned: qbo_products_by_ids(conn, &returned)?,
+    })
+}
+
+pub fn latest_qbo_product_upload(conn: &Connection) -> rusqlite::Result<Option<StoredUpload>> {
+    latest_upload(conn, "qbo_product_uploads")
+}
+
+/// Every product ever seen, by full name (byte order); check `missing_since` for presence.
+pub fn list_qbo_products(conn: &Connection) -> rusqlite::Result<Vec<QboProduct>> {
+    conn.prepare(&format!("SELECT {QBO_PRODUCT_COLS} FROM qbo_products ORDER BY full_name"))?
+        .query_map([], row_to_qbo_product)?
+        .collect()
+}
+
+/// Exact, case-sensitive lookup by full name.
+pub fn get_qbo_product(conn: &Connection, full_name: &str) -> rusqlite::Result<Option<QboProduct>> {
+    conn.query_row(
+        &format!("SELECT {QBO_PRODUCT_COLS} FROM qbo_products WHERE full_name = ?1"),
+        [full_name],
+        row_to_qbo_product,
+    )
+    .optional()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,7 +2073,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, 8);
         assert_eq!(annual_fee_years(&conn).unwrap(), Vec::<String>::new());
         // Idempotent.
         migrate(&conn).unwrap();
@@ -1248,7 +2094,7 @@ mod tests {
         migrate(&conn).unwrap();
 
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, 8);
         let o = get_order(&conn, "o1").unwrap().unwrap();
         assert_eq!((o.status, o.total_cents, o.lines.len()), (OrderStatus::Paid, 3500, 1));
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
@@ -1476,7 +2322,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, 8);
         assert_eq!(list_members(&conn).unwrap().len(), 1, "existing data survives");
         // The new tables accept rows, and the foreign keys are wired up.
         conn.execute_batch(
@@ -1513,7 +2359,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, 8);
         let cols: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('tt_events')")
             .unwrap()
@@ -1632,5 +2478,420 @@ mod tests {
             rows.iter().map(|r| r.invoice.as_ref().map(|i| i.invoice_number.as_str())).collect::<Vec<_>>(),
             [None, Some("INV-9"), None]
         );
+    }
+
+    // ---- QuickBooks invoice export (schema v8) ----
+
+    fn migrated() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrate(&conn).unwrap();
+        conn
+    }
+
+    fn add_user(conn: &Connection, id: i64, first: &str, kind: &str) {
+        conn.execute(
+            "INSERT INTO tt_users (tt_user_id, first_name, last_name, member_kind, synced_at) VALUES (?1, ?2, 'Smith', ?3, 'then')",
+            params![id, first, kind],
+        )
+        .unwrap();
+    }
+
+    fn hh(id: i64, name: &str) -> TtHousehold {
+        TtHousehold {
+            tt_household_id: id,
+            name: name.into(),
+            line1: "1 Main St".into(),
+            line2: String::new(),
+            city: "Anytown".into(),
+            state: "OH".into(),
+            zip_code: "44000".into(),
+        }
+    }
+
+    fn up(by: &str) -> UploadRecord {
+        UploadRecord { uploaded_by: by.into(), uploaded_at: "2026-11-01T00:00:00Z".into(), report_stamp: None, sha256: "ab".into() }
+    }
+
+    fn cust(name: &str, email: &str) -> QboCustomerRow {
+        QboCustomerRow {
+            display_name: name.into(),
+            emails: email.into(),
+            full_name: String::new(),
+            phone: String::new(),
+            billing_address: String::new(),
+        }
+    }
+
+    fn prod(name: &str) -> QboProductRow {
+        QboProductRow { full_name: name.into(), product_type: "Service".into(), description: String::new(), sales_price: None }
+    }
+
+    fn names<T, F: Fn(&T) -> &str>(v: &[T], f: F) -> Vec<String> {
+        v.iter().map(|x| f(x).to_string()).collect()
+    }
+
+    #[test]
+    fn v7_database_with_invoices_migrates_to_v8() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "{SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} {SCHEMA_V5} {SCHEMA_V6} {SCHEMA_V7} PRAGMA user_version = 7;"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO tt_users (tt_user_id, first_name, last_name, member_kind, synced_at) VALUES (7, 'Alex', 'Smith', 'youth', 'then');
+             INSERT INTO tt_events (tt_event_id, title, event_type, activity_at, end_at, synced_at)
+                 VALUES (101, 'Fall Campout', 'Campout', '2026-09-18T18:00:00-04:00', NULL, 'then');
+             INSERT INTO tt_attendance (tt_event_id, tt_user_id, name, rsvp_status, attended) VALUES (101, 7, 'Alex Smith', 'yes', 1);
+             INSERT INTO campout_invoices (tt_event_id, tt_user_id, invoice_number, amount_cents, recorded_by, recorded_at)
+                 VALUES (101, 7, 'INV-9', 4000, 't@x', 'then');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 8);
+        // The hand-recorded invoice survives with null QBO columns.
+        let row: (String, Option<i64>, Option<String>, Option<String>) = conn
+            .query_row("SELECT invoice_number, qbo_batch_id, qbo_customer, qbo_product FROM campout_invoices", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("INV-9".to_string(), None, None, None));
+        let email: Option<String> = conn.query_row("SELECT email FROM tt_users WHERE tt_user_id = 7", [], |r| r.get(0)).unwrap();
+        assert_eq!(email, None);
+        for t in [
+            "tt_households", "tt_household_members", "scout_billing_household", "qbo_customer_uploads", "qbo_customers",
+            "household_customers", "qbo_product_uploads", "qbo_products", "campout_products", "qbo_export_batches",
+            "qbo_export_files", "invoice_counter",
+        ] {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        }
+        migrate(&conn).unwrap(); // idempotent
+    }
+
+    #[test]
+    fn v8_constraints_hold() {
+        let conn = migrated();
+        // The counter is a single row that cannot be lowered or removed.
+        assert!(conn.execute("INSERT INTO invoice_counter (id, last_number) VALUES (2, 0)", []).is_err());
+        conn.execute("UPDATE invoice_counter SET last_number = 5", []).unwrap();
+        assert!(conn.execute("UPDATE invoice_counter SET last_number = 4", []).is_err());
+        assert!(conn.execute("DELETE FROM invoice_counter", []).is_err());
+        // Batches are voided by a pair of columns; files have a known kind.
+        conn.execute("INSERT INTO qbo_export_batches (scouting_year, invoice_date, created_by, created_at) VALUES ('y', 'd', 'a', 'n')", [])
+            .unwrap();
+        assert!(conn.execute("UPDATE qbo_export_batches SET voided_by = 'a'", []).is_err());
+        assert!(conn
+            .execute("INSERT INTO qbo_export_files VALUES (1, 1, 'bogus', 'f.csv', '', 0, 0)", [])
+            .is_err());
+        conn.execute("INSERT INTO qbo_export_files VALUES (1, 1, 'new', 'f.csv', 'x', 1, 4000)", []).unwrap();
+        // Household links need a household, and a state from the list.
+        assert!(set_household_customer(
+            &conn,
+            &HouseholdCustomer {
+                tt_household_id: 99,
+                display_name: "X".into(),
+                email_at_link: String::new(),
+                state: LinkState::New,
+                confirmed_by: "a".into(),
+                confirmed_at: "n".into(),
+                members_at_link: String::new()
+            }
+        )
+        .is_err());
+        // Customer names are unique, and case-sensitively so.
+        let mut c = conn;
+        upsert_qbo_customers(&mut c, &[cust("Pat Smith", ""), cust("pat smith", "")], &up("a")).unwrap();
+        assert_eq!(list_qbo_customers(&c).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn invoice_numbers_start_at_first_and_never_repeat() {
+        let mut conn = migrated();
+        assert_eq!(next_invoice_numbers(&mut conn, 0, "C", 1001).unwrap(), Vec::<String>::new());
+        assert_eq!(next_invoice_numbers(&mut conn, 3, "C", 1001).unwrap(), ["C1001", "C1002", "C1003"]);
+        assert_eq!(next_invoice_numbers(&mut conn, 2, "C", 1001).unwrap(), ["C1004", "C1005"]);
+        // A changed prefix continues the same sequence; a lower first_number never goes back.
+        assert_eq!(next_invoice_numbers(&mut conn, 1, "", 1).unwrap(), ["1006"]);
+        // A later, higher first_number jumps ahead.
+        assert_eq!(next_invoice_numbers(&mut conn, 1, "C", 2000).unwrap(), ["C2000"]);
+    }
+
+    #[test]
+    fn invoice_numbers_are_not_reused_after_a_void() {
+        let mut conn = migrated();
+        conn.execute_batch(
+            "INSERT INTO tt_events (tt_event_id, title, event_type, synced_at) VALUES (1, 'Camp', 'Campout', 'then');
+             INSERT INTO qbo_export_batches (id, scouting_year, invoice_date, created_by, created_at) VALUES (1, 'y', 'd', 'a', 'n');",
+        )
+        .unwrap();
+        add_user(&conn, 7, "Alex", "youth");
+        conn.execute("INSERT INTO tt_attendance VALUES (1, 7, 'Alex Smith', 'yes', 1)", []).unwrap();
+        let first = next_invoice_numbers(&mut conn, 2, "C", 1001).unwrap();
+        assert_eq!(first, ["C1001", "C1002"]);
+        conn.execute(
+            "INSERT INTO campout_invoices (tt_event_id, tt_user_id, invoice_number, amount_cents, recorded_by, recorded_at, qbo_batch_id, qbo_customer, qbo_product)
+             VALUES (1, 7, 'C1002', 4000, 'a', 'n', 1, 'Pat Smith (Alex)', 'adkdep')",
+            [],
+        )
+        .unwrap();
+        // Void: the invoice rows go away, the numbers must stay spent.
+        assert!(clear_campout_invoice(&conn, 7, 1).unwrap());
+        assert_eq!(next_invoice_numbers(&mut conn, 2, "C", 1001).unwrap(), ["C1003", "C1004"]);
+        // A hand-recorded number replaces a batch row and drops its QBO columns.
+        conn.execute(
+            "INSERT INTO campout_invoices (tt_event_id, tt_user_id, invoice_number, amount_cents, recorded_by, recorded_at, qbo_batch_id, qbo_customer, qbo_product)
+             VALUES (1, 7, 'C1003', 4000, 'a', 'n', 1, 'Pat Smith (Alex)', 'adkdep')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(record_campout_invoice(&mut conn, 7, &[1], "HAND-1", None, "a", "n2").unwrap(), 1);
+        let row: (String, Option<i64>, Option<String>, Option<String>) = conn
+            .query_row("SELECT invoice_number, qbo_batch_id, qbo_customer, qbo_product FROM campout_invoices", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("HAND-1".to_string(), None, None, None));
+    }
+
+    #[test]
+    fn invoice_numbers_skip_numbers_already_recorded_by_hand() {
+        let mut conn = migrated();
+        conn.execute_batch(
+            "INSERT INTO tt_events (tt_event_id, title, event_type, synced_at) VALUES (1, 'Camp', 'Campout', 'then');",
+        )
+        .unwrap();
+        for (uid, no) in [(7, "C1001"), (8, "c1002"), (9, "C1003"), (10, "C1006")] {
+            add_user(&conn, uid, "Alex", "youth");
+            conn.execute("INSERT INTO tt_attendance VALUES (1, ?1, 'Alex Smith', 'yes', 1)", [uid]).unwrap();
+            assert_eq!(record_campout_invoice(&mut conn, uid, &[1], no, None, "a", "n").unwrap(), 1);
+        }
+        assert_eq!(next_invoice_numbers(&mut conn, 3, "C", 1001).unwrap(), ["C1004", "C1005", "C1007"]);
+        // Skipped values are behind the counter and never come back.
+        assert_eq!(next_invoice_numbers(&mut conn, 1, "C", 1001).unwrap(), ["C1008"]);
+    }
+
+    #[test]
+    fn invoice_numbers_roll_back_with_the_callers_transaction() {
+        let mut conn = migrated();
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(issue_invoice_numbers(&tx, 2, "C", 10).unwrap(), ["C10", "C11"]);
+            drop(tx); // rolled back
+        }
+        assert_eq!(next_invoice_numbers(&mut conn, 1, "C", 10).unwrap(), ["C10"]);
+    }
+
+    #[test]
+    fn household_memberships_are_replaced_per_user() {
+        let mut conn = migrated();
+        add_user(&conn, 1, "Alex", "youth");
+        add_user(&conn, 2, "Pat", "adult");
+        let a = hh(10, "Smith");
+        let b = hh(20, "Smith-Jones");
+        replace_household_memberships(&mut conn, 1, &[a.clone(), b.clone()], "t1").unwrap();
+        replace_household_memberships(&mut conn, 2, std::slice::from_ref(&a), "t1").unwrap();
+        assert_eq!(household_ids_of_user(&conn, 1).unwrap(), [10, 20]);
+        let all = list_households(&conn).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].household.clone(), all[0].member_ids.clone()), (a.clone(), vec![1, 2]));
+        assert_eq!(all[1].member_ids, [1]);
+        // A new list replaces the old one and refreshes the address.
+        let moved = TtHousehold { city: "Elsewhere".into(), ..a.clone() };
+        replace_household_memberships(&mut conn, 1, std::slice::from_ref(&moved), "t2").unwrap();
+        assert_eq!(household_ids_of_user(&conn, 1).unwrap(), [10]);
+        let all = list_households(&conn).unwrap();
+        assert_eq!(all[0].household.city, "Elsewhere");
+        assert_eq!(all[1].member_ids, Vec::<i64>::new(), "an emptied household stays, memberless");
+        // Another user's memberships are untouched; none at all empties the user.
+        assert_eq!(household_ids_of_user(&conn, 2).unwrap(), [10]);
+        replace_household_memberships(&mut conn, 2, &[], "t3").unwrap();
+        assert_eq!(household_ids_of_user(&conn, 2).unwrap(), Vec::<i64>::new());
+        // Duplicates in the input are harmless.
+        replace_household_memberships(&mut conn, 2, &[a.clone(), a], "t4").unwrap();
+        assert_eq!(household_ids_of_user(&conn, 2).unwrap(), [10]);
+        assert!(replace_household_memberships(&mut conn, 99, &[b], "t5").is_err(), "unknown user");
+    }
+
+    #[test]
+    fn billing_choice_survives_resync_and_clears_when_the_scout_leaves() {
+        let mut conn = migrated();
+        add_user(&conn, 1, "Alex", "youth");
+        let (a, b) = (hh(10, "A"), hh(20, "B"));
+        replace_household_memberships(&mut conn, 1, &[a.clone(), b.clone()], "t1").unwrap();
+        assert_eq!(get_billing_household(&conn, 1).unwrap(), None);
+        assert!(!set_billing_household(&conn, 1, 30, "t@x", "n").unwrap(), "not a member");
+        assert!(set_billing_household(&conn, 1, 20, "t@x", "n1").unwrap());
+        assert!(set_billing_household(&conn, 1, 10, "u@x", "n2").unwrap());
+        assert_eq!(
+            get_billing_household(&conn, 1).unwrap(),
+            Some(BillingChoice { tt_user_id: 1, tt_household_id: 10, chosen_by: "u@x".into(), chosen_at: "n2".into() })
+        );
+        // Re-sync with the same households keeps it.
+        let u = replace_household_memberships(&mut conn, 1, &[a.clone(), b.clone()], "t2").unwrap();
+        assert!(!u.cleared_billing_choice);
+        assert_eq!(get_billing_household(&conn, 1).unwrap().unwrap().tt_household_id, 10);
+        // Leaving a different household keeps it; leaving the chosen one clears and flags it.
+        assert!(!replace_household_memberships(&mut conn, 1, std::slice::from_ref(&a), "t3").unwrap().cleared_billing_choice);
+        assert!(get_billing_household(&conn, 1).unwrap().is_some());
+        assert!(replace_household_memberships(&mut conn, 1, &[b], "t4").unwrap().cleared_billing_choice);
+        assert_eq!(get_billing_household(&conn, 1).unwrap(), None);
+        assert!(!clear_billing_household(&conn, 1).unwrap());
+    }
+
+    #[test]
+    fn household_customer_get_set_clear() {
+        let mut conn = migrated();
+        add_user(&conn, 1, "Alex", "youth");
+        replace_household_memberships(&mut conn, 1, &[hh(10, "A"), hh(20, "B")], "t").unwrap();
+        assert_eq!(get_household_customer(&conn, 10).unwrap(), None);
+        let mut c = HouseholdCustomer {
+            tt_household_id: 10,
+            display_name: "Smith, Pat".into(),
+            email_at_link: "pat@example.org".into(),
+            state: LinkState::Linked,
+            confirmed_by: "t@x".into(),
+            confirmed_at: "n1".into(),
+            members_at_link: "1,2".into(),
+        };
+        set_household_customer(&conn, &c).unwrap();
+        assert_eq!(get_household_customer(&conn, 10).unwrap(), Some(c.clone()));
+        c.display_name = "Pat Smith (Alex)".into();
+        c.state = LinkState::New;
+        set_household_customer(&conn, &c).unwrap();
+        assert_eq!(get_household_customer(&conn, 10).unwrap(), Some(c.clone()));
+        set_household_customer(&conn, &HouseholdCustomer { tt_household_id: 20, ..c.clone() }).unwrap();
+        assert_eq!(households_with_customer(&conn, "Pat Smith (Alex)").unwrap(), [10, 20]);
+        assert_eq!(households_with_customer(&conn, "pat smith (alex)").unwrap(), Vec::<i64>::new());
+        assert_eq!(list_household_customers(&conn).unwrap().len(), 2);
+        assert!(clear_household_customer(&conn, 10).unwrap());
+        assert!(!clear_household_customer(&conn, 10).unwrap());
+        assert_eq!(get_household_customer(&conn, 10).unwrap(), None);
+    }
+
+    #[test]
+    fn campout_products_get_set_clear_and_survive_resync() {
+        let mut conn = migrated();
+        conn.execute("INSERT INTO tt_events (tt_event_id, title, event_type, synced_at) VALUES (5, 'Camp', 'Campout', 'then')", []).unwrap();
+        assert_eq!(get_campout_product(&conn, 5).unwrap(), None);
+        set_campout_product(&conn, 5, "August Outing", "t@x", "n1").unwrap();
+        set_campout_product(&conn, 5, " adkdep", "u@x", "n2").unwrap();
+        let want = CampoutProduct { tt_event_id: 5, product_name: " adkdep".into(), set_by: "u@x".into(), set_at: "n2".into() };
+        assert_eq!(get_campout_product(&conn, 5).unwrap(), Some(want.clone()));
+        assert_eq!(list_campout_products(&conn).unwrap(), [want]);
+        assert!(set_campout_product(&conn, 6, "x", "a", "n").is_err(), "unknown event");
+        assert!(set_campout_product(&conn, 5, "", "a", "n").is_err(), "empty name");
+        // A sync that rewrites the event keeps the assignment.
+        let snap = TtSnapshot {
+            events: vec![TtEvent { tt_event_id: 5, title: "Camp 2".into(), event_type: "Campout".into(), activity_at: None, end_at: None }],
+            ..Default::default()
+        };
+        let run = TtSyncRun {
+            synced_by: "t@x".into(),
+            synced_at: "now".into(),
+            start_on: "a".into(),
+            end_on: "b".into(),
+            event_types: "Campout".into(),
+            users: 0,
+            events: 1,
+            attendees: 0,
+        };
+        store_tt_snapshot(&mut conn, &snap, &run).unwrap();
+        assert_eq!(get_campout_product(&conn, 5).unwrap().unwrap().product_name, " adkdep");
+        assert!(clear_campout_product(&conn, 5).unwrap());
+        assert!(!clear_campout_product(&conn, 5).unwrap());
+    }
+
+    #[test]
+    fn tt_user_email_can_be_set_and_cleared() {
+        let conn = migrated();
+        add_user(&conn, 1, "Alex", "youth");
+        assert!(set_tt_user_email(&conn, 1, Some("a@example.org")).unwrap());
+        let e: Option<String> = conn.query_row("SELECT email FROM tt_users WHERE tt_user_id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(e.as_deref(), Some("a@example.org"));
+        assert!(set_tt_user_email(&conn, 1, None).unwrap());
+        assert!(!set_tt_user_email(&conn, 2, Some("x@example.org")).unwrap());
+    }
+
+    #[test]
+    fn customer_upsert_is_exact_and_marks_missing_and_returning() {
+        let mut conn = migrated();
+        assert_eq!(latest_qbo_customer_upload(&conn).unwrap(), None);
+        let d1 = upsert_qbo_customers(
+            &mut conn,
+            &[cust("Smith, Pat", "pat@example.org"), cust("Pat/Sam Jones (Alex)", ""), cust("O'Neil  Kim", "")],
+            &up("t@x"),
+        )
+        .unwrap();
+        assert_eq!(names(&d1.added, |c| &c.display_name), ["Smith, Pat", "Pat/Sam Jones (Alex)", "O'Neil  Kim"]);
+        assert!(d1.gone.is_empty() && d1.returned.is_empty());
+        let l = latest_qbo_customer_upload(&conn).unwrap().unwrap();
+        assert_eq!((l.id, l.row_count, l.record.uploaded_by.as_str()), (d1.upload_id, 3, "t@x"));
+
+        // Second upload: one stays (with new details), one vanishes, one differs only by case
+        // (so is a different, new customer), and the double space is preserved.
+        let d2 = upsert_qbo_customers(
+            &mut conn,
+            &[cust("Smith, Pat", "new@example.org"), cust("o'neil  kim", ""), cust("O'Neil  Kim", "")],
+            &up("t@x"),
+        )
+        .unwrap();
+        assert_eq!(names(&d2.added, |c| &c.display_name), ["o'neil  kim"]);
+        assert_eq!(names(&d2.gone, |c| &c.display_name), ["Pat/Sam Jones (Alex)"]);
+        assert!(d2.returned.is_empty());
+        let gone = get_qbo_customer(&conn, "Pat/Sam Jones (Alex)").unwrap().unwrap();
+        assert_eq!((gone.missing_since, gone.last_seen_upload, gone.first_seen_upload), (Some(d2.upload_id), d1.upload_id, d1.upload_id));
+        let stayed = get_qbo_customer(&conn, "Smith, Pat").unwrap().unwrap();
+        assert_eq!((stayed.emails.as_str(), stayed.missing_since, stayed.last_seen_upload), ("new@example.org", None, d2.upload_id));
+        assert_eq!(get_qbo_customer(&conn, "smith, pat").unwrap(), None, "lookup is exact");
+
+        // Third upload: the missing one is still missing (its marker doesn't move, and it is not
+        // reported gone again); then it comes back in a fourth.
+        let d3 = upsert_qbo_customers(&mut conn, &[cust("Smith, Pat", "new@example.org")], &up("t@x")).unwrap();
+        assert_eq!(names(&d3.gone, |c| &c.display_name), ["O'Neil  Kim", "o'neil  kim"]);
+        assert_eq!(get_qbo_customer(&conn, "Pat/Sam Jones (Alex)").unwrap().unwrap().missing_since, Some(d2.upload_id));
+        let d4 = upsert_qbo_customers(&mut conn, &[cust("Smith, Pat", ""), cust("Pat/Sam Jones (Alex)", "")], &up("t@x")).unwrap();
+        assert_eq!(names(&d4.returned, |c| &c.display_name), ["Pat/Sam Jones (Alex)"]);
+        assert!(d4.added.is_empty());
+        assert_eq!(get_qbo_customer(&conn, "Pat/Sam Jones (Alex)").unwrap().unwrap().missing_since, None);
+        // Nothing was ever deleted.
+        assert_eq!(list_qbo_customers(&conn).unwrap().len(), 4);
+        assert_eq!(latest_qbo_customer_upload(&conn).unwrap().unwrap().id, d4.upload_id);
+    }
+
+    #[test]
+    fn product_upsert_keeps_names_verbatim_and_tracks_missing() {
+        let mut conn = migrated();
+        let mut rows = vec![prod("adkdep"), prod(" padded "), prod("Camps:Spring")];
+        rows[0].sales_price = Some("40.00".into());
+        rows[0].description = "line one\nline two".into();
+        let d1 = upsert_qbo_products(&mut conn, &rows, &up("t@x")).unwrap();
+        assert_eq!(d1.added.len(), 3);
+        let p = get_qbo_product(&conn, "adkdep").unwrap().unwrap();
+        assert_eq!((p.sales_price.as_deref(), p.description.as_str(), p.product_type.as_str()), (Some("40.00"), "line one\nline two", "Service"));
+        assert!(get_qbo_product(&conn, "padded").unwrap().is_none(), "no trimming on lookup");
+        assert!(get_qbo_product(&conn, " padded ").unwrap().is_some());
+
+        let d2 = upsert_qbo_products(&mut conn, &[prod("adkdep"), prod("Camps:Spring"), prod("April")], &up("t@x")).unwrap();
+        assert_eq!(names(&d2.added, |p| &p.full_name), ["April"]);
+        assert_eq!(names(&d2.gone, |p| &p.full_name), [" padded "]);
+        assert_eq!(get_qbo_product(&conn, " padded ").unwrap().unwrap().missing_since, Some(d2.upload_id));
+        let d3 = upsert_qbo_products(&mut conn, &[prod(" padded ")], &up("t@x")).unwrap();
+        assert_eq!(names(&d3.returned, |p| &p.full_name), [" padded "]);
+        assert_eq!(names(&d3.gone, |p| &p.full_name), ["adkdep", "Camps:Spring", "April"]);
+        assert_eq!(list_qbo_products(&conn).unwrap().len(), 4);
+        assert_eq!(latest_qbo_product_upload(&conn).unwrap().unwrap().row_count, 1);
+    }
+
+    #[test]
+    fn failed_upload_changes_nothing() {
+        let mut conn = migrated();
+        upsert_qbo_customers(&mut conn, &[cust("A", "")], &up("t@x")).unwrap();
+        // An empty display name violates the CHECK; the whole upload rolls back.
+        assert!(upsert_qbo_customers(&mut conn, &[cust("B", ""), cust("", "")], &up("t@x")).is_err());
+        assert_eq!(names(&list_qbo_customers(&conn).unwrap(), |c| &c.display_name), ["A"]);
+        assert_eq!(get_qbo_customer(&conn, "A").unwrap().unwrap().missing_since, None);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM qbo_customer_uploads", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
     }
 }

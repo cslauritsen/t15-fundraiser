@@ -30,6 +30,31 @@ struct RawCatalog {
     /// Annual camping fee page; the feature is disabled when absent.
     #[serde(default)]
     annual_fee: Option<RawAnnualFee>,
+    /// QuickBooks invoice CSV export; the feature is disabled when absent.
+    #[serde(default)]
+    qbo_invoices: Option<RawQboInvoices>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQboInvoices {
+    terms: String,
+    #[serde(default)]
+    number_prefix: String,
+    #[serde(default = "default_first_number")]
+    first_number: i64,
+    #[serde(default)]
+    note_to_customer: String,
+    #[serde(default = "default_snapshot_warn_days")]
+    snapshot_warn_days: i64,
+}
+
+fn default_first_number() -> i64 {
+    1
+}
+
+fn default_snapshot_warn_days() -> i64 {
+    7
 }
 
 #[derive(Deserialize)]
@@ -134,12 +159,70 @@ impl AnnualFeeConfig {
     }
 }
 
+/// QBO's invoice number limit.
+const QBO_INVOICE_NUMBER_MAX_CHARS: usize = 21;
+/// Digits of invoice number reserved beyond `first_number`'s own length when checking the limit.
+const QBO_INVOICE_NUMBER_MIN_DIGITS: usize = 6;
+
+/// The validated `qbo_invoices` block: settings for the QuickBooks invoice CSV export.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QboInvoicesConfig {
+    /// QBO payment terms written on every invoice; must already exist in QBO.
+    pub terms: String,
+    /// Invoice numbers are this prefix plus a sequence number; may be empty.
+    pub number_prefix: String,
+    /// The first sequence number, used only while none has been issued.
+    pub first_number: i64,
+    pub note_to_customer: String,
+    /// Warn when the QBO customer snapshot is older than this many days.
+    pub snapshot_warn_days: i64,
+}
+
+impl QboInvoicesConfig {
+    fn parse(raw: RawQboInvoices, problems: &mut Vec<String>) -> Option<Self> {
+        let n = problems.len();
+        let terms = raw.terms.trim().to_string();
+        if terms.is_empty() || terms.chars().any(char::is_control) {
+            problems.push("qbo_invoices.terms must be non-empty and contain no control characters".into());
+        }
+        if raw.number_prefix.chars().any(|c| c.is_control() || c.is_whitespace() || c == ',' || c == '"') {
+            problems.push("qbo_invoices.number_prefix must not contain whitespace, control characters, commas or quotes".into());
+        }
+        if raw.note_to_customer.chars().any(char::is_control) {
+            problems.push("qbo_invoices.note_to_customer must not contain control characters".into());
+        }
+        if raw.first_number < 1 || raw.first_number > 999_999_999_999 {
+            problems.push("qbo_invoices.first_number must be between 1 and 999999999999".into());
+        } else {
+            let digits = raw.first_number.to_string().len().max(QBO_INVOICE_NUMBER_MIN_DIGITS);
+            if raw.number_prefix.chars().count() + digits > QBO_INVOICE_NUMBER_MAX_CHARS {
+                problems.push(format!(
+                    "qbo_invoices.number_prefix {:?} is too long: prefix plus a {digits}-digit number must fit \
+                     QBO's {QBO_INVOICE_NUMBER_MAX_CHARS}-character invoice number limit",
+                    raw.number_prefix
+                ));
+            }
+        }
+        if !(1..=3650).contains(&raw.snapshot_warn_days) {
+            problems.push("qbo_invoices.snapshot_warn_days must be 1-3650".into());
+        }
+        (problems.len() == n).then(|| QboInvoicesConfig {
+            terms,
+            number_prefix: raw.number_prefix,
+            first_number: raw.first_number,
+            note_to_customer: raw.note_to_customer.trim().to_string(),
+            snapshot_warn_days: raw.snapshot_warn_days,
+        })
+    }
+}
+
 /// Immutable, validated catalog. Loaded once at startup.
 #[derive(Debug)]
 pub struct Catalog {
     pub closes_at: DateTime<FixedOffset>,
     view: CatalogResponse,
     pub annual_fee: Option<AnnualFeeConfig>,
+    pub qbo_invoices: Option<QboInvoicesConfig>,
 }
 
 impl Catalog {
@@ -227,6 +310,8 @@ impl Catalog {
 
         let annual_fee = raw.annual_fee.and_then(|f| AnnualFeeConfig::parse(f, &mut problems));
 
+        let qbo_invoices = raw.qbo_invoices.and_then(|q| QboInvoicesConfig::parse(q, &mut problems));
+
         if !problems.is_empty() {
             bail!("{} problem(s):\n  - {}", problems.len(), problems.join("\n  - "));
         }
@@ -234,6 +319,7 @@ impl Catalog {
         Ok(Catalog {
             closes_at,
             annual_fee,
+            qbo_invoices,
             view: CatalogResponse {
                 open: true,
                 closes_at: closes_at.to_rfc3339(),
@@ -380,6 +466,60 @@ annual_fee:
         // Typos are rejected like the rest of the catalog.
         let typo = FEE.replace("max_scouts", "max_scout");
         assert!(Catalog::parse(&format!("{GOOD}{typo}"), |_| true).is_err());
+    }
+
+    const QBO: &str = r#"
+qbo_invoices:
+  terms: "Due on receipt"
+  number_prefix: "C"
+  first_number: 1001
+  note_to_customer: " Thank you. "
+  snapshot_warn_days: 7
+"#;
+
+    #[test]
+    fn qbo_invoices_is_optional_and_parses() {
+        assert!(Catalog::parse(GOOD, |_| true).unwrap().qbo_invoices.is_none());
+        let q = Catalog::parse(&format!("{GOOD}{QBO}"), |_| true).unwrap().qbo_invoices.unwrap();
+        assert_eq!(
+            q,
+            QboInvoicesConfig {
+                terms: "Due on receipt".into(),
+                number_prefix: "C".into(),
+                first_number: 1001,
+                note_to_customer: "Thank you.".into(),
+                snapshot_warn_days: 7,
+            }
+        );
+        // Only terms is required.
+        let min = "\nqbo_invoices:\n  terms: Net 15\n";
+        let q = Catalog::parse(&format!("{GOOD}{min}"), |_| true).unwrap().qbo_invoices.unwrap();
+        assert_eq!((q.number_prefix.as_str(), q.first_number, q.snapshot_warn_days, q.note_to_customer.as_str()), ("", 1, 7, ""));
+    }
+
+    #[test]
+    fn bad_qbo_invoices_block_is_rejected() {
+        let check = |from: &str, to: &str, want: &str| {
+            let err = Catalog::parse(&format!("{GOOD}{}", QBO.replace(from, to)), |_| true).unwrap_err().to_string();
+            assert!(err.contains(want), "{from} -> {to}: {err}");
+        };
+        check("\"Due on receipt\"", "\"  \"", "qbo_invoices.terms");
+        check("\"Due on receipt\"", "\"a\\tb\"", "qbo_invoices.terms");
+        check("first_number: 1001", "first_number: 0", "first_number");
+        check("first_number: 1001", "first_number: -5", "first_number");
+        check("snapshot_warn_days: 7", "snapshot_warn_days: 0", "snapshot_warn_days");
+        check("number_prefix: \"C\"", "number_prefix: \"A B\"", "number_prefix");
+        check("number_prefix: \"C\"", "number_prefix: \"ABCDEFGHIJKLMNOPQRSTUV\"", "too long");
+        check("number_prefix: \"C\"", "number_prefix: \"ABCDEFGHIJKLMNOP\"", "too long"); // 16 + 6 > 21
+        check("note_to_customer: \" Thank you. \"", "note_to_customer: \"a\\nb\"", "note_to_customer");
+        // A 15-character prefix plus six digits is exactly 21.
+        let ok = QBO.replace("number_prefix: \"C\"", "number_prefix: \"ABCDEFGHIJKLMNO\"");
+        assert!(Catalog::parse(&format!("{GOOD}{ok}"), |_| true).is_ok());
+        // Typos and a stray item field are rejected like the rest of the catalog.
+        let typo = QBO.replace("terms:", "term:");
+        assert!(Catalog::parse(&format!("{GOOD}{typo}"), |_| true).is_err());
+        let item = QBO.replace("snapshot_warn_days: 7", "snapshot_warn_days: 7\n  item: Sales");
+        assert!(Catalog::parse(&format!("{GOOD}{item}"), |_| true).is_err());
     }
 
     #[test]

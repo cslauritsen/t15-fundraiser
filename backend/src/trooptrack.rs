@@ -10,7 +10,7 @@
 //! deliberately tolerant (a list may come bare or wrapped in an object, ids as numbers or
 //! strings) and lives in pure functions that are unit-tested against sample bodies.
 
-use crate::db::{MemberKind, TtAttendance, TtEvent, TtSnapshot, TtUser};
+use crate::db::{MemberKind, TtAttendance, TtEvent, TtHousehold, TtSnapshot, TtUser};
 use chrono::{Datelike, NaiveDate};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use trooptrack_api_client::{ApiClient, ApiClientConfig, ApiError};
 
-/// Event details are fetched one request per event; this many at a time.
+/// Event and user details are fetched one request each; this many at a time.
 const DETAIL_CONCURRENCY: usize = 4;
 
 /// Server-side TroopTrack settings. Present only when `TT_PARTNER_TOKEN` is set.
@@ -36,8 +36,27 @@ pub struct SyncRequest {
     pub event_types: Vec<String>,
 }
 
+/// One user's households, from a successfully fetched `GET /v1/users/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserHouseholds {
+    pub tt_user_id: i64,
+    pub households: Vec<TtHousehold>,
+}
+
+/// What the per-user detail requests produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HouseholdData {
+    /// Email from the user list, for every listed user (None when blank or absent).
+    pub emails: Vec<(i64, Option<String>)>,
+    /// Users whose detail was fetched; only these get their memberships replaced.
+    pub fetched: Vec<UserHouseholds>,
+    /// Users whose detail request failed; they keep their previous memberships.
+    pub failed: Vec<i64>,
+}
+
 pub struct SyncResult {
     pub snapshot: TtSnapshot,
+    pub households: HouseholdData,
     /// Every event type in the date range, matched or not, so the form can suggest them.
     pub event_types_seen: BTreeSet<String>,
 }
@@ -83,7 +102,9 @@ pub async fn sync(cfg: &TtConfig, req: SyncRequest) -> Result<SyncResult, SyncEr
     }
     drop(req.password);
 
-    let users = parse_users(&client.get_users().await?);
+    let users_body = client.get_users().await?;
+    let users = parse_users(&users_body);
+    let emails = parse_user_emails(&users_body);
     let listed = parse_event_list(
         &client.get_events(&req.start_on.to_string(), &req.end_on.to_string()).await?,
     );
@@ -107,13 +128,36 @@ pub async fn sync(cfg: &TtConfig, req: SyncRequest) -> Result<SyncResult, SyncEr
         details[i] = Some(res?);
     }
 
+    // Then each user's households, same concurrency. A failed request is not fatal: that user
+    // just keeps their stored memberships. The error text is not logged because a response body
+    // can carry fields (money accounts) that must never reach the log.
+    let mut set = tokio::task::JoinSet::new();
+    for u in &users {
+        let (client, sem, id) = (client.clone(), sem.clone(), u.tt_user_id);
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
+            // An unexpected body counts as a failed request, like a transport error.
+            (id, client.get_user(id).await.ok().and_then(|v| parse_user_households(&v)))
+        });
+    }
+    let mut hh = HouseholdData { emails, ..Default::default() };
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((id, Some(households))) => hh.fetched.push(UserHouseholds { tt_user_id: id, households }),
+            Ok((id, None)) => hh.failed.push(id),
+            Err(e) => return Err(SyncError::Api(format!("user fetch task failed: {e}"))),
+        }
+    }
+    hh.fetched.sort_by_key(|u| u.tt_user_id);
+    hh.failed.sort_unstable();
+
     let mut snapshot = TtSnapshot { users, ..Default::default() };
     for (listed, body) in wanted.into_iter().zip(details) {
         let (event, attendance) = parse_event_details(&listed, &body.expect("every task reported"));
         snapshot.events.push(event);
         snapshot.attendance.extend(attendance);
     }
-    Ok(SyncResult { snapshot, event_types_seen })
+    Ok(SyncResult { snapshot, households: hh, event_types_seen })
 }
 
 fn type_matches(event_type: &str, wanted: &[String]) -> bool {
@@ -175,6 +219,54 @@ pub fn parse_users(v: &Value) -> Vec<TtUser> {
             Some(TtUser { tt_user_id: id, first_name: first, last_name: last, kind: classify_member(u) })
         })
         .collect()
+}
+
+/// The `email` of each record of `GET /v1/users`, trimmed; blank or missing is `None`.
+pub fn parse_user_emails(v: &Value) -> Vec<(i64, Option<String>)> {
+    list(v, &["users", "members", "data"])
+        .iter()
+        .filter_map(|u| Some((id_field(u, &["user_id", "id"])?, str_field(u, &["email"]))))
+        .collect()
+}
+
+/// The households in a `GET /v1/users/{id}` body (`{"user": {"households": [...]}}`). Reads only
+/// the household fields: the rest of the record (money accounts, ranks, badges) is never
+/// looked at. `None` means the body is not a user record at all (an error object, HTML, no
+/// `user` object, or `households` that is present but not an array): the caller must treat that
+/// as a failed fetch, never as "no households". A user object whose `households` is missing,
+/// null or empty legitimately has none. An entry without an id is skipped, and a repeated id
+/// keeps its first entry. A body without the `user` wrapper is read as the user itself if it
+/// has a `households` key.
+pub fn parse_user_households(v: &Value) -> Option<Vec<TtHousehold>> {
+    let user = match v.get("user") {
+        Some(u) if u.is_object() => u,
+        Some(_) => return None,
+        None if v.get("households").is_some() => v,
+        None => return None,
+    };
+    let list: &[Value] = match user.get("households") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(a)) => a,
+        Some(_) => return None,
+    };
+    let mut out: Vec<TtHousehold> = Vec::new();
+    for h in list {
+        let Some(id) = id_field(h, &["household_id", "id"]) else { continue };
+        if out.iter().any(|x| x.tt_household_id == id) {
+            continue;
+        }
+        let s = |k: &str| str_field(h, &[k]).unwrap_or_default();
+        out.push(TtHousehold {
+            tt_household_id: id,
+            name: s("name"),
+            line1: s("line1"),
+            line2: s("line2"),
+            city: s("city"),
+            state: s("state"),
+            zip_code: s("zip_code"),
+        });
+    }
+    Some(out)
 }
 
 /// "First Middle Last" -> ("First Middle", "Last"); "Last, First" -> ("First", "Last").
@@ -294,6 +386,59 @@ mod tests {
         assert_eq!((u[1].tt_user_id, u[1].first_name.as_str(), u[1].last_name.as_str()), (8, "Jordan Lee", "Brown"));
         assert_eq!((u[2].first_name.as_str(), u[2].last_name.as_str(), u[2].kind), ("Sam", "Doe", MemberKind::Adult));
         assert_eq!(parse_users(&json!([{"user_id": 1, "first_name": "A", "last_name": "B"}])).len(), 1);
+    }
+
+    #[test]
+    fn user_emails_are_trimmed_and_blank_means_none() {
+        let body = json!({"users": [
+            {"user_id": 1, "email": "  pat@example.com "},
+            {"user_id": "2", "email": ""},
+            {"user_id": 3, "email": "   "},
+            {"user_id": 4},
+            {"user_id": 5, "email": 7},
+            {"email": "no-id@example.com"}
+        ]});
+        let e = parse_user_emails(&body);
+        assert_eq!(
+            e,
+            vec![(1, Some("pat@example.com".into())), (2, None), (3, None), (4, None), (5, None)]
+        );
+    }
+
+    #[test]
+    fn user_households_parse_tolerantly_and_ignore_everything_else() {
+        let body = json!({"user": {
+            "user_id": 7,
+            "money_accounts": [{"balance": "12.00"}],
+            "ranks": [{"name": "Tenderfoot"}],
+            "households": [
+                {"household_id": 10, "name": " Smith Home ", "line1": "1 Main St", "line2": "", "city": "Anytown", "state": "OH", "zip_code": "44100"},
+                {"household_id": "20", "name": "Smith Other", "line1": null, "zip_code": 44101},
+                {"household_id": 10, "name": "duplicate id"},
+                {"name": "no id"},
+                "junk"
+            ]
+        }});
+        let h = parse_user_households(&body).expect("a user record");
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].tt_household_id, h[0].name.as_str(), h[0].line1.as_str(), h[0].zip_code.as_str()), (10, "Smith Home", "1 Main St", "44100"));
+        assert_eq!((h[1].tt_household_id, h[1].line1.as_str(), h[1].zip_code.as_str()), (20, "", ""));
+
+        // A user object with no households is legitimately empty.
+        assert_eq!(parse_user_households(&json!({"user": {"households": []}})), Some(vec![]));
+        assert_eq!(parse_user_households(&json!({"user": {"households": null}})), Some(vec![]));
+        assert_eq!(parse_user_households(&json!({"user": {}})), Some(vec![]));
+        // Anything else is an unexpected shape: a failed fetch, not "no households".
+        assert_eq!(parse_user_households(&json!({"user": {"households": "none"}})), None);
+        assert_eq!(parse_user_households(&json!({"user": {"households": {"household_id": 3}}})), None);
+        assert_eq!(parse_user_households(&json!("<html>")), None);
+        assert_eq!(parse_user_households(&json!({"error": "rate limited"})), None);
+        assert_eq!(parse_user_households(&json!({"user": "x"})), None);
+        assert_eq!(parse_user_households(&json!({"user": null})), None);
+        assert_eq!(parse_user_households(&json!([])), None);
+        assert_eq!(parse_user_households(&json!({})), None);
+        // A body without the "user" wrapper is read as the user itself.
+        assert_eq!(parse_user_households(&json!({"households": [{"household_id": 3}]})).map(|h| h.len()), Some(1));
     }
 
     #[test]
