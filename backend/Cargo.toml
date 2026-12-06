@@ -17,7 +17,7 @@ shared = { path = "../shared" }
 trooptrack-api-client = { path = "../vendor/trooptrack-api-client" }
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 csv = "1"
@@ -45,7 +45,11 @@ url = "2"
 base64 = "0.22"
 webauthn-rs-proto = "0.5"
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+calamine = "0.39.0"
+# Already in the tree through calamine; used to look at an .xlsx container before parsing it.
+zip = { version = "9", default-features = false }
 
 [dev-dependencies]
 http-body-util = "0.1"
+rust_xlsxwriter = "0.105.0"
 webauthn-authenticator-rs = { version = "0.5", features = ["softpasskey"] }

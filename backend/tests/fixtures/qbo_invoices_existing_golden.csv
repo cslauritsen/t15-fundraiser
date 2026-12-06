@@ -1,0 +1,4 @@
+*InvoiceNo,*Customer,*InvoiceDate,*DueDate,Terms,Location,Memo,Item(Product/Service),ItemDescription,ItemQuantity,ItemRate,*ItemAmount,Service Date,Note to customer
+1001,"Smith, Pat",12/05/2026,12/05/2026,Net 30,,Campouts 2026-2027,October Outing,"Sam Smith: Fall ""Rendezvous"" (10/3/2026)",1,40.00,40.00,10/03/2026,"Thank you, Troop 15"
+1001,"Smith, Pat",12/05/2026,12/05/2026,Net 30,,Campouts 2026-2027,November Outing,Kim Smith: Lake Trip (11/14/2026),1,45.00,45.00,11/14/2026,"Thank you, Troop 15"
+1002,O'Neil/Sam (Alex),12/05/2026,12/05/2026,Net 30,,Campouts 2026-2027,October Outing,Alex O'Neil: Café Hike (10/3/2026),1,40.00,40.00,10/03/2026,"Thank you, Troop 15"

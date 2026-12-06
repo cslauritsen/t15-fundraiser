@@ -1,0 +1,2 @@
+*InvoiceNo,*Customer,*InvoiceDate,*DueDate,Terms,Location,Memo,Item(Product/Service),ItemDescription,ItemQuantity,ItemRate,*ItemAmount,Service Date,Note to customer
+1003,Zoë  Müller 2,12/05/2026,12/05/2026,Net 30,,Campouts 2026-2027,October Outing,Zoë Müller: Fall Rendezvous (10/3/2026),1,40.00,40.00,10/03/2026,"Thank you, Troop 15"
