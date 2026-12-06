@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod admin_households;
 pub mod annual_fee;
 pub mod auth;
 pub mod catalog;
