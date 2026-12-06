@@ -128,7 +128,8 @@ pub fn router(state: AppState, dirs: Option<StaticDirs>) -> Router {
         .merge(
             admin::routes()
                 .merge(auth::routes())
-                .layer(middleware::from_fn(auth::reissue_session_cookie)),
+                .layer(middleware::from_fn(auth::reissue_session_cookie))
+                .layer(middleware::from_fn_with_state(state.clone(), admin::nav_scope)),
         )
         .route("/api/{*rest}", any(|| async { ApiError::not_found() }));
 

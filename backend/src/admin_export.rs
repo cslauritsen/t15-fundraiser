@@ -84,6 +84,8 @@ pub struct ReadyLine {
     pub date: NaiveDate,
     pub product: String,
     pub amount_cents: i64,
+    /// `(surcharge id, label)` for a surcharge line; None for the campout fee itself.
+    pub surcharge: Option<(i64, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +103,22 @@ pub struct HeldLine {
     pub title: String,
     pub date: String,
     pub reason: Reason,
+    /// The surcharge's label when the held line is a surcharge.
+    pub surcharge: Option<String>,
+}
+
+/// One thing a scout owes for one campout: the fee, or one surcharge.
+struct Item {
+    uid: i64,
+    scout_name: String,
+    sort_name: (String, String),
+    active: bool,
+    fee_in_review: bool,
+    event: i64,
+    title: String,
+    activity_at: Option<String>,
+    /// `(id, label, amount)` for a surcharge; None for the campout fee.
+    surcharge: Option<(i64, String, i64)>,
 }
 
 #[derive(Debug, Default)]
@@ -117,8 +135,10 @@ fn product_usable(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     Ok(db::get_qbo_product(conn, name)?.is_some_and(|p| p.missing_since.is_none()))
 }
 
-/// The not-yet-invoiced campouts of `year`, split into invoices that can be generated now and
-/// lines that must wait. Also returns all billable rows (invoiced or not) for the campout list.
+/// The not-yet-invoiced campouts and surcharges of `year`, split into invoices that can be
+/// generated now and lines that must wait. Surcharges also apply to scouts who paid the annual fee,
+/// and unbillable campouts produce nothing. Also returns all billable fee rows (invoiced or not)
+/// for the campout list.
 pub fn compute_preview(conn: &Connection, year: &str, rate: Option<i64>) -> rusqlite::Result<(Preview, Vec<db::BillableCampout>)> {
     let Some((start, end)) = trooptrack::scouting_year_range(year) else {
         return Ok((Preview::default(), Vec::new()));
@@ -131,9 +151,43 @@ pub fn compute_preview(conn: &Connection, year: &str, rate: Option<i64>) -> rusq
     let mut invoices: BTreeMap<i64, ReadyInvoice> = BTreeMap::new();
     let mut held = Vec::new();
 
-    for r in rows.iter().filter(|r| r.invoice.is_none()) {
-        let uid = r.scout.tt_user_id;
-        let scout_name = format!("{} {}", r.scout.first_name, r.scout.last_name);
+    let mut items: Vec<Item> = rows
+        .iter()
+        .filter(|r| r.invoice.is_none())
+        .map(|r| Item {
+            uid: r.scout.tt_user_id,
+            scout_name: format!("{} {}", r.scout.first_name, r.scout.last_name),
+            sort_name: (r.scout.last_name.to_lowercase(), r.scout.first_name.to_lowercase()),
+            active: r.active,
+            fee_in_review: r.fee_in_review,
+            event: r.tt_event_id,
+            title: r.title.clone(),
+            activity_at: r.activity_at.clone(),
+            surcharge: None,
+        })
+        .collect();
+    for d in db::due_surcharges(conn, year, &start.to_string(), &end.to_string())? {
+        items.push(Item {
+            uid: d.scout.tt_user_id,
+            scout_name: format!("{} {}", d.scout.first_name, d.scout.last_name),
+            sort_name: (d.scout.last_name.to_lowercase(), d.scout.first_name.to_lowercase()),
+            active: d.active,
+            fee_in_review: d.fee_in_review,
+            event: d.tt_event_id,
+            title: d.title,
+            activity_at: d.activity_at,
+            surcharge: Some((d.surcharge_id, d.label, d.amount_cents)),
+        });
+    }
+    // The fee line comes before its campout's surcharges.
+    items.sort_by(|a, b| {
+        (&a.sort_name, a.uid, &a.activity_at, a.event, a.surcharge.as_ref().map(|s| s.0))
+            .cmp(&(&b.sort_name, b.uid, &b.activity_at, b.event, b.surcharge.as_ref().map(|s| s.0)))
+    });
+
+    for r in &items {
+        let uid = r.uid;
+        let scout_name = r.scout_name.clone();
         let date_text = r.activity_at.as_deref().and_then(|t| t.get(..10)).unwrap_or("").to_string();
 
         let household = match household_of.get(&uid) {
@@ -183,13 +237,13 @@ pub fn compute_preview(conn: &Connection, year: &str, rate: Option<i64>) -> rusq
                 Ok(c) => c,
                 Err(r) => return Ok(Err(r)),
             };
-            if rate.is_none() {
+            if rate.is_none() && r.surcharge.is_none() {
                 return Ok(Err(Reason::NoRate));
             }
             let Ok(date) = NaiveDate::parse_from_str(&date_text, "%Y-%m-%d") else {
                 return Ok(Err(Reason::NoDate));
             };
-            let Some(product) = products.get(&r.tt_event_id) else {
+            let Some(product) = products.get(&r.event) else {
                 return Ok(Err(Reason::NoProduct));
             };
             let ok = match product_ok.get(product) {
@@ -211,15 +265,26 @@ pub fn compute_preview(conn: &Connection, year: &str, rate: Option<i64>) -> rusq
                 invoices.entry(hid).or_insert_with(|| ReadyInvoice { household_id: hid, customer, kind, lines: Vec::new() }).lines.push(ReadyLine {
                     active: r.active,
                     tt_user_id: uid,
-                    tt_event_id: r.tt_event_id,
+                    tt_event_id: r.event,
                     scout_name,
                     title: r.title.clone(),
                     date,
                     product,
-                    amount_cents: rate.expect("checked above"),
+                    amount_cents: match &r.surcharge {
+                        Some((_, _, cents)) => *cents,
+                        None => rate.expect("checked above"),
+                    },
+                    surcharge: r.surcharge.as_ref().map(|(id, label, _)| (*id, label.clone())),
                 });
             }
-            Err(reason) => held.push(HeldLine { tt_user_id: uid, scout_name, title: r.title.clone(), date: date_text, reason }),
+            Err(reason) => held.push(HeldLine {
+                tt_user_id: uid,
+                scout_name,
+                title: r.title.clone(),
+                date: date_text,
+                reason,
+                surcharge: r.surcharge.as_ref().map(|s| s.1.clone()),
+            }),
         }
     }
     let mut ready: Vec<ReadyInvoice> = invoices.into_values().collect();
@@ -250,6 +315,13 @@ pub fn preview_hash(ready: &[ReadyInvoice]) -> String {
             put(&l.date.to_string());
             put(&l.product);
             put(&l.amount_cents.to_string());
+            match &l.surcharge {
+                Some((id, label)) => {
+                    put(&id.to_string());
+                    put(label);
+                }
+                None => put(""),
+            }
         }
     }
     hex::encode(h.finalize())
@@ -272,6 +344,7 @@ fn to_invoices(ready: &[ReadyInvoice], numbers: &[String]) -> Vec<Invoice> {
                     campout_date: l.date,
                     product_name: l.product.clone(),
                     amount_cents: l.amount_cents,
+                    surcharge: l.surcharge.as_ref().map(|s| s.1.clone()),
                 })
                 .collect(),
         })
@@ -361,12 +434,20 @@ pub fn generate(
     for (inv, no) in preview.ready.iter().zip(&numbers) {
         for l in &inv.lines {
             // Plain INSERT: the primary key refuses a campout that is somehow already invoiced.
-            tx.execute(
-                "INSERT INTO campout_invoices
-                     (tt_event_id, tt_user_id, invoice_number, amount_cents, recorded_by, recorded_at, qbo_batch_id, qbo_customer, qbo_product)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![l.tt_event_id, l.tt_user_id, no, l.amount_cents, by, now, batch_id, inv.customer, l.product],
-            )?;
+            match &l.surcharge {
+                None => tx.execute(
+                    "INSERT INTO campout_invoices
+                         (tt_event_id, tt_user_id, invoice_number, amount_cents, recorded_by, recorded_at, qbo_batch_id, qbo_customer, qbo_product)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![l.tt_event_id, l.tt_user_id, no, l.amount_cents, by, now, batch_id, inv.customer, l.product],
+                )?,
+                Some((sid, _)) => tx.execute(
+                    "INSERT INTO surcharge_invoices
+                         (surcharge_id, tt_user_id, invoice_number, amount_cents, recorded_by, recorded_at, qbo_batch_id, qbo_customer, qbo_product)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![sid, l.tt_user_id, no, l.amount_cents, by, now, batch_id, inv.customer, l.product],
+                )?,
+            };
             lines += 1;
         }
     }
@@ -421,6 +502,16 @@ pub fn void_batch(conn: &mut Connection, batch_id: i64, by: &str, now: &str) -> 
         cleared += tx.execute(
             "DELETE FROM campout_invoices WHERE tt_event_id = ?1 AND tt_user_id = ?2 AND qbo_batch_id = ?3",
             params![event, user, batch_id],
+        )?;
+    }
+    let sur: Vec<(i64, i64, String)> = tx
+        .prepare("SELECT surcharge_id, tt_user_id, invoice_number FROM surcharge_invoices WHERE qbo_batch_id = ?1")?
+        .query_map([batch_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (sid, user, _) in sur.iter().filter(|(_, _, no)| numbers.contains(no)) {
+        cleared += tx.execute(
+            "DELETE FROM surcharge_invoices WHERE surcharge_id = ?1 AND tt_user_id = ?2 AND qbo_batch_id = ?3",
+            params![sid, user, batch_id],
         )?;
     }
     tx.execute("UPDATE qbo_export_batches SET voided_by = ?2, voided_at = ?3 WHERE id = ?1", params![batch_id, by, now])?;
@@ -597,6 +688,13 @@ fn notice_for(code: &str) -> Option<(bool, String)> {
         "product-cleared" => (false, "Cleared the campout's product; its lines are held back until one is chosen.".into()),
         "product-shared" => (true, "Another campout already uses that product. Tick the confirmation box to share it.".into()),
         "bad-product" => (true, "Choose a product from the list; it must be in the latest product snapshot.".into()),
+        "surcharge-added" => (false, "Added the surcharge: every scout who attended gets one extra line (annual fee payers too).".into()),
+        "surcharge-removed" => (false, "Removed the surcharge.".into()),
+        "surcharge-billed" => (true, "That surcharge is already on invoices. Void their batch first.".into()),
+        "bad-surcharge" => (true, "A surcharge needs a short label (no line breaks) and a positive amount, like 25 or 12.50.".into()),
+        "marked-unbillable" => (false, "Marked unbillable: no fee and no surcharges will be invoiced for it.".into()),
+        "unbillable-invoiced" => (true, "That campout already has invoices. Void their batch before marking it unbillable.".into()),
+        "unbillable-cleared" => (false, "The campout is billable again.".into()),
         "bad-event" => (true, "That campout is not one of this year's billable campouts.".into()),
         "refused" => (true, "Nothing was generated: the snapshots or configuration are not ready (see the notes at the top).".into()),
         "unlinked-fees" => (
@@ -618,6 +716,8 @@ fn troop_offset(st: &AppState) -> FixedOffset {
 struct PageData {
     preview: Preview,
     rows: Vec<db::BillableCampout>,
+    campouts: Vec<db::YearCampout>,
+    surcharges: Vec<db::Surcharge>,
     products: Vec<db::QboProduct>,
     campout_products: HashMap<i64, db::CampoutProduct>,
     customer_upload: Option<db::StoredUpload>,
@@ -628,9 +728,12 @@ struct PageData {
 
 fn load_page(conn: &Connection, year: &str, rate: Option<i64>) -> rusqlite::Result<PageData> {
     let (preview, rows) = compute_preview(conn, year, rate)?;
+    let (start, end) = trooptrack::scouting_year_range(year).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
     Ok(PageData {
         preview,
         rows,
+        campouts: db::year_campouts(conn, &start, &end)?,
+        surcharges: db::list_surcharges(conn)?,
         products: db::list_qbo_products(conn)?,
         campout_products: db::list_campout_products(conn)?.into_iter().map(|p| (p.tt_event_id, p)).collect(),
         customer_upload: db::latest_qbo_customer_upload(conn)?,
@@ -720,17 +823,12 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
           back. Changing a product affects future exports only.</p>";
     let present: Vec<&db::QboProduct> = d.products.iter().filter(|p| p.missing_since.is_none()).collect();
     let mut events: Vec<(i64, String, String, usize, usize)> = Vec::new();
-    for r in &d.rows {
-        let date = r.activity_at.as_deref().and_then(|t| t.get(..10)).unwrap_or("").to_string();
-        match events.iter_mut().find(|e| e.0 == r.tt_event_id) {
-            Some(e) => {
-                e.3 += 1;
-                e.4 += usize::from(r.invoice.is_none());
-            }
-            None => events.push((r.tt_event_id, r.title.clone(), date, 1, usize::from(r.invoice.is_none()))),
-        }
+    for c in &d.campouts {
+        let date = c.activity_at.as_deref().and_then(|t| t.get(..10)).unwrap_or("").to_string();
+        let total = d.rows.iter().filter(|r| r.tt_event_id == c.tt_event_id).count();
+        let pending = d.rows.iter().filter(|r| r.tt_event_id == c.tt_event_id && r.invoice.is_none()).count();
+        events.push((c.tt_event_id, c.title.clone(), date, total, pending));
     }
-    events.sort_by(|a, b| (&a.2, a.0).cmp(&(&b.2, b.0)));
     if events.is_empty() {
         h += "<p>No campouts with billable attendance this year. <a href=\"/admin/trooptrack\">Sync from TroopTrack</a> if that is unexpected.</p>";
     } else if present.is_empty() {
@@ -745,9 +843,21 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
             *m.entry(p.product_name.as_str()).or_default() += 1;
             m
         });
-        h += "<div class=\"scroll\"><table><tr><th>Campout</th><th>Date</th><th>Scouts</th><th>Product</th></tr>";
+        h += "<div class=\"scroll\"><table><tr><th>Campout</th><th>Date</th><th>Scouts</th><th>Product</th><th>Unbillable / surcharges</th></tr>";
         for (id, title, date, total, pending) in &events {
             let current = d.campout_products.get(id).map(|p| p.product_name.as_str());
+            let camp = d.campouts.iter().find(|c| c.tt_event_id == *id);
+            let adjust = adjust_cell(year, *id, camp, &d.surcharges);
+            if let Some(reason) = camp.and_then(|c| c.unbillable.as_deref()) {
+                h += &format!(
+                    "<tr id=\"ev-{id}\"><td>{}</td><td>{}</td><td class=\"n\">{}</td><td><span class=\"dup\">Unbillable: no fee and no surcharges</span></td><td>{adjust}</td></tr>",
+                    esc(title),
+                    esc(date),
+                    camp.map(|c| c.attendees).unwrap_or(0),
+                );
+                let _ = reason;
+                continue;
+            }
             let mut status = String::new();
             if let Some(c) = current {
                 let ok = present.iter().any(|p| p.full_name == c);
@@ -797,7 +907,7 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
                 )
             };
             h += &format!(
-                "<tr id=\"ev-{id}\"><td>{}</td><td>{}</td><td class=\"n\">{total} ({pending} not invoiced)</td><td>{form}{status}</td></tr>",
+                "<tr id=\"ev-{id}\"><td>{}</td><td>{}</td><td class=\"n\">{total} ({pending} not invoiced)</td><td>{form}{status}</td><td>{adjust}</td></tr>",
                 esc(title),
                 esc(date)
             );
@@ -863,10 +973,11 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
                     String::new()
                 };
                 h += &format!(
-                    "<tr>{first}<td>{}{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td></tr>",
+                    "<tr>{first}<td>{}{}</td><td>{}{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td></tr>",
                     esc(&l.scout_name),
                     if l.active { "" } else { " <span class=\"dup\">inactive</span>" },
                     esc(&l.title),
+                    l.surcharge.as_ref().map(|(_, label)| format!(" <strong>+ surcharge: {}</strong>", esc(label))).unwrap_or_default(),
                     l.date,
                     esc(&l.product),
                     money(l.amount_cents)
@@ -882,7 +993,14 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
         h += "<p>These wait for a later export once fixed. A household's invoice carries only its ready lines.</p>\
               <div class=\"scroll\"><table><tr><th>Scout</th><th>Campout</th><th>Date</th><th>Reason</th></tr>";
         for l in &d.preview.held {
-            h += &format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", esc(&l.scout_name), esc(&l.title), esc(&l.date), esc(&l.reason.text()));
+            h += &format!(
+                "<tr><td>{}</td><td>{}{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&l.scout_name),
+                esc(&l.title),
+                l.surcharge.as_ref().map(|label| format!(" <strong>+ surcharge: {}</strong>", esc(label))).unwrap_or_default(),
+                esc(&l.date),
+                esc(&l.reason.text())
+            );
         }
         h += "</table></div>";
     }
@@ -987,6 +1105,55 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
     h
 }
 
+/// The "Unbillable / surcharges" cell of a campout row.
+fn adjust_cell(year: &str, id: i64, camp: Option<&db::YearCampout>, surcharges: &[db::Surcharge]) -> String {
+    let esc = html_escape;
+    let y = esc(year);
+    let mut c = String::new();
+    let marked = camp.and_then(|c| c.unbillable.as_deref());
+    if let Some(reason) = marked {
+        c += &format!(
+            "<p>Marked unbillable{}. <form method=\"post\" action=\"/admin/qbo-export\" style=\"display:inline\"><input type=\"hidden\" name=\"year\" value=\"{y}\">\
+             <input type=\"hidden\" name=\"event_id\" value=\"{id}\"><button type=\"submit\" name=\"action\" value=\"clear_unbillable\">Make billable again</button></form></p>",
+            if reason.is_empty() { String::new() } else { format!(": {}", esc(reason)) }
+        );
+        return c;
+    }
+    for s in surcharges.iter().filter(|s| s.tt_event_id == id) {
+        c += &format!(
+            "<p>Surcharge <strong>{}</strong>: {} per scout ({} billed) \
+             <form method=\"post\" action=\"/admin/qbo-export\" style=\"display:inline\"><input type=\"hidden\" name=\"year\" value=\"{y}\">\
+             <input type=\"hidden\" name=\"surcharge_id\" value=\"{}\"><button type=\"submit\" name=\"action\" value=\"delete_surcharge\"{}>Remove</button></form></p>",
+            esc(&s.label),
+            money(s.amount_cents),
+            s.billed,
+            s.id,
+            if s.billed > 0 { " disabled title=\"already invoiced: void the batch first\"" } else { "" }
+        );
+    }
+    c += &format!(
+        "<form method=\"post\" action=\"/admin/qbo-export\"><input type=\"hidden\" name=\"year\" value=\"{y}\"><input type=\"hidden\" name=\"event_id\" value=\"{id}\">\
+         <input name=\"label\" placeholder=\"surcharge, e.g. Lodging\" maxlength=\"80\" size=\"18\"> $<input name=\"amount\" placeholder=\"0.00\" size=\"6\" inputmode=\"decimal\"> \
+         <button type=\"submit\" name=\"action\" value=\"add_surcharge\">Add surcharge</button></form>\
+         <form method=\"post\" action=\"/admin/qbo-export\"><input type=\"hidden\" name=\"year\" value=\"{y}\"><input type=\"hidden\" name=\"event_id\" value=\"{id}\">\
+         <input name=\"reason\" placeholder=\"reason (optional)\" maxlength=\"120\" size=\"18\"> \
+         <button type=\"submit\" name=\"action\" value=\"mark_unbillable\">Mark unbillable</button></form>"
+    );
+    c
+}
+
+/// Dollars as typed ("12", "12.5", "$12.50") to cents; None unless positive, at most two decimals
+/// and at most $10,000.
+pub fn parse_dollars(text: &str) -> Option<i64> {
+    let t = text.trim().trim_start_matches('$').trim();
+    let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
+    if whole.is_empty() && frac.is_empty() || frac.len() > 2 || !whole.chars().chain(frac.chars()).all(|c| c.is_ascii_digit()) || whole.len() > 5 {
+        return None;
+    }
+    let cents = whole.parse::<i64>().unwrap_or(0) * 100 + format!("{frac:0<2}").parse::<i64>().unwrap_or(0);
+    (1..=1_000_000).contains(&cents).then_some(cents)
+}
+
 // ---- Actions ----------------------------------------------------------------------------------------
 
 async fn export_action(
@@ -1045,6 +1212,60 @@ async fn export_action(
             match r {
                 Ok(code) => {
                     tracing::info!(email, tt_event_id = event, result = code, "QBO campout product {}", if setting { "set" } else { "cleared" });
+                    back(code)
+                }
+                Err(e) => failed(e),
+            }
+        }
+        "mark_unbillable" | "clear_unbillable" | "add_surcharge" | "delete_surcharge" => {
+            let action = field("action").to_string();
+            let (y, by) = (year.clone(), email.clone());
+            let event = field("event_id").parse::<i64>().ok();
+            let surcharge_id = field("surcharge_id").parse::<i64>().ok();
+            let (reason, label, amount) = (field("reason").to_string(), field("label").to_string(), parse_dollars(field("amount")));
+            let r = st
+                .db
+                .call(move |c| {
+                    let bad = |s: &str| s.contains(|ch: char| ch.is_control());
+                    if action == "delete_surcharge" {
+                        let Some(id) = surcharge_id else { return Ok("bad-surcharge") };
+                        return Ok(if db::delete_surcharge(c, id)? { "surcharge-removed" } else { "surcharge-billed" });
+                    }
+                    let Some(event) = event else { return Ok("bad-event") };
+                    let known = match trooptrack::scouting_year_range(&y) {
+                        Some((a, b)) => db::year_campouts(c, &a.to_string(), &b.to_string())?.iter().any(|e| e.tt_event_id == event),
+                        None => false,
+                    };
+                    if !known {
+                        return Ok("bad-event");
+                    }
+                    Ok(match action.as_str() {
+                        "mark_unbillable" => {
+                            if bad(&reason) || reason.chars().count() > 120 {
+                                "bad-surcharge"
+                            } else if db::set_campout_unbillable(c, event, &reason, &by, &now)? {
+                                "marked-unbillable"
+                            } else {
+                                "unbillable-invoiced"
+                            }
+                        }
+                        "clear_unbillable" => {
+                            db::clear_campout_unbillable(c, event)?;
+                            "unbillable-cleared"
+                        }
+                        _ => match amount {
+                            Some(cents) if !label.is_empty() && label.chars().count() <= 80 && !bad(&label) => {
+                                db::add_surcharge(c, event, &label, cents, &by, &now)?;
+                                "surcharge-added"
+                            }
+                            _ => "bad-surcharge",
+                        },
+                    })
+                })
+                .await;
+            match r {
+                Ok(code) => {
+                    tracing::info!(email, action = field("action"), result = code, "QBO campout adjustment");
                     back(code)
                 }
                 Err(e) => failed(e),
@@ -1159,6 +1380,16 @@ async fn download_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dollars_parse_to_positive_cents() {
+        for (t, c) in [("15", 1500), ("$15", 1500), (" 12.5 ", 1250), ("12.50", 1250), ("0.05", 5), (".5", 50), ("10000", 1_000_000)] {
+            assert_eq!(parse_dollars(t), Some(c), "{t}");
+        }
+        for t in ["", "0", "0.00", "-3", "1.234", "abc", "1,000", "10000.01", "$", ".", "1e3"] {
+            assert_eq!(parse_dollars(t), None, "{t}");
+        }
+    }
 
     fn p(name: &str, desc: &str) -> db::QboProduct {
         db::QboProduct {

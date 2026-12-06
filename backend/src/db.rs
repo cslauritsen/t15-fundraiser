@@ -350,6 +350,40 @@ CREATE TRIGGER invoice_counter_keep_row BEFORE DELETE ON invoice_counter
 BEGIN SELECT RAISE(ABORT, 'invoice counter row cannot be deleted'); END;
 ";
 
+/// Version 9: campouts the treasurer marked unbillable, and per-campout surcharges. A surcharge
+/// is a flat extra charge for every scout who attended one campout, billed as its own invoice line
+/// whether or not the scout paid the annual fee; `surcharge_invoices` records what was billed.
+const SCHEMA_V9: &str = "
+CREATE TABLE campout_unbillable (
+    tt_event_id  INTEGER PRIMARY KEY REFERENCES tt_events(tt_event_id),
+    reason       TEXT NOT NULL DEFAULT '',
+    set_by       TEXT NOT NULL,
+    set_at       TEXT NOT NULL
+);
+CREATE TABLE campout_surcharges (
+    id            INTEGER PRIMARY KEY,
+    tt_event_id   INTEGER NOT NULL REFERENCES tt_events(tt_event_id),
+    label         TEXT NOT NULL CHECK (label <> ''),
+    amount_cents  INTEGER NOT NULL CHECK (amount_cents > 0),
+    created_by    TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX campout_surcharges_event ON campout_surcharges(tt_event_id);
+CREATE TABLE surcharge_invoices (
+    surcharge_id    INTEGER NOT NULL REFERENCES campout_surcharges(id),
+    tt_user_id      INTEGER NOT NULL,
+    invoice_number  TEXT NOT NULL,
+    amount_cents    INTEGER NOT NULL,
+    recorded_by     TEXT NOT NULL,
+    recorded_at     TEXT NOT NULL,
+    qbo_batch_id    INTEGER REFERENCES qbo_export_batches(id),
+    qbo_customer    TEXT,
+    qbo_product     TEXT,
+    PRIMARY KEY (surcharge_id, tt_user_id)
+);
+CREATE INDEX surcharge_invoices_batch ON surcharge_invoices(qbo_batch_id);
+";
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -375,6 +409,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 8 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"))?;
+    }
+    if version < 9 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V9} PRAGMA user_version = 9; COMMIT;"))?;
     }
     Ok(())
 }
@@ -1075,6 +1112,7 @@ pub fn billable_campouts(conn: &Connection, year: &str, start_on: &str, end_on: 
          LEFT JOIN campout_invoices i ON i.tt_event_id = a.tt_event_id AND i.tt_user_id = a.tt_user_id
          WHERE a.attended = 1
            AND substr(e.activity_at, 1, 10) BETWEEN ?2 AND ?3
+           AND NOT EXISTS(SELECT 1 FROM campout_unbillable ub WHERE ub.tt_event_id = e.tt_event_id)
            AND NOT EXISTS(SELECT 1 FROM scout_links l JOIN annual_fees f ON f.id = l.annual_fee_id
                           WHERE l.tt_user_id = u.tt_user_id AND f.scouting_year = ?1 AND f.status = 'paid')
          ORDER BY u.last_name COLLATE NOCASE, u.first_name COLLATE NOCASE, u.tt_user_id, e.activity_at, e.tt_event_id",
@@ -1137,6 +1175,162 @@ pub fn clear_campout_invoice(conn: &Connection, tt_user_id: i64, tt_event_id: i6
         "DELETE FROM campout_invoices WHERE tt_event_id = ?1 AND tt_user_id = ?2",
         params![tt_event_id, tt_user_id],
     )? == 1)
+}
+
+// ---- Unbillable campouts and surcharges -------------------------------------------------------------
+
+/// A synced event a youth attended in a scouting year, with the treasurer's flags.
+#[derive(Debug, Clone, PartialEq)]
+pub struct YearCampout {
+    pub tt_event_id: i64,
+    pub title: String,
+    pub activity_at: Option<String>,
+    /// Set when the treasurer marked the event unbillable (the reason may be empty).
+    pub unbillable: Option<String>,
+    pub attendees: i64,
+    /// Fee or surcharge invoice rows exist for it.
+    pub has_invoices: bool,
+}
+
+/// Events dated `start_on`..=`end_on` that at least one youth member attended, by date.
+pub fn year_campouts(conn: &Connection, start_on: &str, end_on: &str) -> rusqlite::Result<Vec<YearCampout>> {
+    conn.prepare(
+        "SELECT e.tt_event_id, e.title, e.activity_at, ub.reason,
+                (SELECT COUNT(*) FROM tt_attendance a JOIN tt_users u ON u.tt_user_id = a.tt_user_id AND u.member_kind = 'youth'
+                  WHERE a.tt_event_id = e.tt_event_id AND a.attended = 1),
+                EXISTS(SELECT 1 FROM campout_invoices i WHERE i.tt_event_id = e.tt_event_id)
+                 OR EXISTS(SELECT 1 FROM surcharge_invoices si JOIN campout_surcharges s ON s.id = si.surcharge_id
+                            WHERE s.tt_event_id = e.tt_event_id)
+         FROM tt_events e LEFT JOIN campout_unbillable ub ON ub.tt_event_id = e.tt_event_id
+         WHERE substr(e.activity_at, 1, 10) BETWEEN ?1 AND ?2
+           AND EXISTS(SELECT 1 FROM tt_attendance a JOIN tt_users u ON u.tt_user_id = a.tt_user_id AND u.member_kind = 'youth'
+                       WHERE a.tt_event_id = e.tt_event_id AND a.attended = 1)
+         ORDER BY e.activity_at, e.tt_event_id",
+    )?
+    .query_map(params![start_on, end_on], |r| {
+        Ok(YearCampout {
+            tt_event_id: r.get(0)?,
+            title: r.get(1)?,
+            activity_at: r.get(2)?,
+            unbillable: r.get(3)?,
+            attendees: r.get(4)?,
+            has_invoices: r.get(5)?,
+        })
+    })?
+    .collect()
+}
+
+/// Mark an event unbillable (replacing any earlier reason). False if the event does not exist or
+/// already has invoice rows: void the batch first.
+pub fn set_campout_unbillable(conn: &Connection, tt_event_id: i64, reason: &str, by: &str, now: &str) -> rusqlite::Result<bool> {
+    let blocked: bool = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM tt_events WHERE tt_event_id = ?1)
+             OR EXISTS(SELECT 1 FROM campout_invoices WHERE tt_event_id = ?1)
+             OR EXISTS(SELECT 1 FROM surcharge_invoices si JOIN campout_surcharges s ON s.id = si.surcharge_id WHERE s.tt_event_id = ?1)",
+        [tt_event_id],
+        |r| r.get(0),
+    )?;
+    if blocked {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO campout_unbillable (tt_event_id, reason, set_by, set_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (tt_event_id) DO UPDATE SET reason = excluded.reason, set_by = excluded.set_by, set_at = excluded.set_at",
+        params![tt_event_id, reason, by, now],
+    )?;
+    Ok(true)
+}
+
+/// Make an event billable again. False if it was not marked.
+pub fn clear_campout_unbillable(conn: &Connection, tt_event_id: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM campout_unbillable WHERE tt_event_id = ?1", [tt_event_id])? == 1)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Surcharge {
+    pub id: i64,
+    pub tt_event_id: i64,
+    pub label: String,
+    pub amount_cents: i64,
+    pub created_by: String,
+    /// Scouts already invoiced for it.
+    pub billed: i64,
+}
+
+pub fn list_surcharges(conn: &Connection) -> rusqlite::Result<Vec<Surcharge>> {
+    conn.prepare(
+        "SELECT s.id, s.tt_event_id, s.label, s.amount_cents, s.created_by,
+                (SELECT COUNT(*) FROM surcharge_invoices si WHERE si.surcharge_id = s.id)
+         FROM campout_surcharges s ORDER BY s.tt_event_id, s.id",
+    )?
+    .query_map([], |r| {
+        Ok(Surcharge { id: r.get(0)?, tt_event_id: r.get(1)?, label: r.get(2)?, amount_cents: r.get(3)?, created_by: r.get(4)?, billed: r.get(5)? })
+    })?
+    .collect()
+}
+
+/// Add a surcharge to an event. Errors on an unknown event, an empty label or a non-positive amount.
+pub fn add_surcharge(conn: &Connection, tt_event_id: i64, label: &str, amount_cents: i64, by: &str, now: &str) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO campout_surcharges (tt_event_id, label, amount_cents, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![tt_event_id, label, amount_cents, by, now],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Delete a surcharge nobody has been invoiced for. False if it is missing or already billed.
+pub fn delete_surcharge(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM campout_surcharges WHERE id = ?1 AND NOT EXISTS(SELECT 1 FROM surcharge_invoices WHERE surcharge_id = ?1)",
+        [id],
+    )? == 1)
+}
+
+/// One scout owing one surcharge, whether or not they paid the annual fee.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DueSurcharge {
+    pub scout: TtUser,
+    pub active: bool,
+    pub fee_in_review: bool,
+    pub surcharge_id: i64,
+    pub label: String,
+    pub amount_cents: i64,
+    pub tt_event_id: i64,
+    pub title: String,
+    pub activity_at: Option<String>,
+}
+
+/// Surcharges of events dated `start_on`..=`end_on` owed by youth who attended and are not yet
+/// invoiced for them. Unbillable events owe nothing.
+pub fn due_surcharges(conn: &Connection, year: &str, start_on: &str, end_on: &str) -> rusqlite::Result<Vec<DueSurcharge>> {
+    conn.prepare(
+        "SELECT u.tt_user_id, u.first_name, u.last_name, u.member_kind, u.active,
+                EXISTS(SELECT 1 FROM scout_links l JOIN annual_fees f ON f.id = l.annual_fee_id
+                       WHERE l.tt_user_id = u.tt_user_id AND f.scouting_year = ?1 AND f.status = 'needs_review'),
+                s.id, s.label, s.amount_cents, e.tt_event_id, e.title, e.activity_at
+         FROM campout_surcharges s
+         JOIN tt_events e ON e.tt_event_id = s.tt_event_id
+         JOIN tt_attendance a ON a.tt_event_id = e.tt_event_id AND a.attended = 1
+         JOIN tt_users u ON u.tt_user_id = a.tt_user_id AND u.member_kind = 'youth'
+         WHERE substr(e.activity_at, 1, 10) BETWEEN ?2 AND ?3
+           AND NOT EXISTS(SELECT 1 FROM campout_unbillable ub WHERE ub.tt_event_id = e.tt_event_id)
+           AND NOT EXISTS(SELECT 1 FROM surcharge_invoices si WHERE si.surcharge_id = s.id AND si.tt_user_id = u.tt_user_id)
+         ORDER BY u.last_name COLLATE NOCASE, u.first_name COLLATE NOCASE, u.tt_user_id, e.activity_at, e.tt_event_id, s.id",
+    )?
+    .query_map(params![year, start_on, end_on], |r| {
+        Ok(DueSurcharge {
+            scout: row_to_user(r, 0)?,
+            active: r.get(4)?,
+            fee_in_review: r.get(5)?,
+            surcharge_id: r.get(6)?,
+            label: r.get(7)?,
+            amount_cents: r.get(8)?,
+            tt_event_id: r.get(9)?,
+            title: r.get(10)?,
+            activity_at: r.get(11)?,
+        })
+    })?
+    .collect()
 }
 
 /// Paid annual fee rows of `year` not yet linked to a TroopTrack member. Until they are, the
@@ -1512,7 +1706,10 @@ pub fn issue_invoice_numbers(conn: &Connection, count: u32, prefix: &str, first_
     let mut n = (last + 1).max(first_number.max(1));
     // Skip numbers the treasurer already recorded by hand (they exist in QuickBooks too). The
     // counter moves past skipped values, so they are never offered again either.
-    let mut taken = conn.prepare("SELECT 1 FROM campout_invoices WHERE invoice_number = ?1 COLLATE NOCASE")?;
+    let mut taken = conn.prepare(
+        "SELECT 1 FROM campout_invoices WHERE invoice_number = ?1 COLLATE NOCASE
+         UNION ALL SELECT 1 FROM surcharge_invoices WHERE invoice_number = ?1 COLLATE NOCASE",
+    )?;
     let mut numbers = Vec::with_capacity(count as usize);
     while numbers.len() < count as usize {
         let candidate = format!("{prefix}{n}");
@@ -2073,7 +2270,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, 9);
         assert_eq!(annual_fee_years(&conn).unwrap(), Vec::<String>::new());
         // Idempotent.
         migrate(&conn).unwrap();
@@ -2094,7 +2291,7 @@ mod tests {
         migrate(&conn).unwrap();
 
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, 9);
         let o = get_order(&conn, "o1").unwrap().unwrap();
         assert_eq!((o.status, o.total_cents, o.lines.len()), (OrderStatus::Paid, 3500, 1));
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
@@ -2322,7 +2519,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, 9);
         assert_eq!(list_members(&conn).unwrap().len(), 1, "existing data survives");
         // The new tables accept rows, and the foreign keys are wired up.
         conn.execute_batch(
@@ -2359,7 +2556,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, 9);
         let cols: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('tt_events')")
             .unwrap()
@@ -2549,7 +2746,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, 9);
         // The hand-recorded invoice survives with null QBO columns.
         let row: (String, Option<i64>, Option<String>, Option<String>) = conn
             .query_row("SELECT invoice_number, qbo_batch_id, qbo_customer, qbo_product FROM campout_invoices", [], |r| {

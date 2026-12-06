@@ -12,7 +12,7 @@
 
 use super::{AdminSession, session, session::SignInMethod, store};
 use crate::AppState;
-use crate::admin::private_page;
+use crate::admin::plain_page;
 use axum::{
     Json, Router,
     extract::{Request, State},
@@ -42,7 +42,7 @@ pub fn routes() -> Router<AppState> {
 
 /// The signed-out `/admin` page.
 pub(crate) fn sign_in_page() -> Response {
-    let mut resp = private_page(
+    let mut resp = plain_page(
         "Admin sign-in",
         "<h1>Admin sign-in</h1>\
          <p><button type=\"button\" data-passkey-login>Sign in with passkey</button></p>\
@@ -58,7 +58,7 @@ pub(crate) fn sign_in_page() -> Response {
 /// asking the admin to confirm with their passkey. The form runs the step-up ceremony (so the
 /// session is fresh) and then lands on `/admin`, from where the admin repeats the action.
 pub(crate) fn step_up_required_response() -> Response {
-    let mut resp = private_page(
+    let mut resp = plain_page(
         "Confirm it's you",
         "<h1>Confirm it's you</h1>\
          <p>Please confirm it's you with your passkey, then try again.</p>\

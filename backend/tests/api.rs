@@ -1356,6 +1356,71 @@ async fn admin_order_report_shows_summary_review_table_and_orders_by_date_paid()
 }
 
 #[tokio::test]
+async fn admin_landing_page_summarises_the_greenery_sale_and_the_annual_fees() {
+    let h = harness();
+    pay_order_at(&h, wreaths(2), "2026-10-01T08:00:00Z", "2026-10-03T12:00:00Z", 7000).await;
+    pay_order_at(&h, json!([{"item_id": "box", "qty": 1}]), "2026-10-02T08:00:00Z", "2026-10-02T12:00:00Z", 5500).await;
+    pay_order_at(&h, wreaths(1), "2026-10-02T09:00:00Z", "2026-10-04T12:00:00Z", 1).await; // needs review
+    pay_fee(&h, &[("Bobby", "Smith")], None).await;
+
+    let (s, headers, html) = admin_get(&h, "/admin", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("<h1>Overview</h1>") && html.contains("Greenery sale"), "{html}");
+    assert!(html.contains("<th>Orders paid</th><td class=\"n\">2</td>"), "{html}");
+    assert!(html.contains("<td class=\"n\">$125.00</td>"), "{html}");
+    assert!(html.contains("<th>Needs review</th><td class=\"n\"><span class=\"alert\">1</span></td>"), "{html}");
+    // Item by item, paid orders only: two wreaths ($70.00) and one box ($55.00).
+    assert!(html.contains("<td>Wreath</td><td class=\"n\">2</td><td class=\"n\">$70.00</td>"), "{html}");
+    assert!(html.contains("<td>Boxed Wreath</td><td class=\"n\">1</td><td class=\"n\">$55.00</td>"), "{html}");
+    assert!(html.contains("Orders close") && html.contains("currently <strong>"), "{html}");
+    // The annual fee summary sits below the greenery one.
+    assert!(html.find("Greenery sale").unwrap() < html.find("Annual camping fees").unwrap(), "{html}");
+    assert!(html.contains("href=\"/admin/orders\">View orders report"), "{html}");
+}
+
+#[tokio::test]
+async fn signed_in_pages_have_the_navigation_and_sign_in_does_not() {
+    let h = harness();
+    for path in ["/admin", "/admin/orders", "/admin/annual-fees", "/admin/account", "/admin/users", "/admin/qbo-export"] {
+        let (s, _, html) = admin_get(&h, path, true).await;
+        assert_eq!(s, StatusCode::OK, "{path}");
+        assert!(html.contains("<nav class=\"side\""), "{path}: {html}");
+        for want in ["Reports", "Invoicing", "Security", "href=\"/admin/orders\"", "href=\"/admin/account\"", "action=\"/admin/logout\""] {
+            assert!(html.contains(want), "{path} lacks {want}: {html}");
+        }
+    }
+    // Signed out there is nothing to navigate to.
+    let (_, _, html) = admin_get(&h, "/admin", false).await;
+    assert!(!html.contains("<nav") && !html.contains("/admin/logout"), "{html}");
+    // The script that marks the current page is a file, not inline.
+    let (s, headers, js) = admin_get(&h, "/admin/nav.js", false).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(headers.get("content-type").unwrap().to_str().unwrap().starts_with("text/javascript"));
+    assert!(js.contains("aria-current"), "{js}");
+}
+
+#[tokio::test]
+async fn navigation_leaves_out_features_that_are_not_configured() {
+    // The default test harness has the annual fee but no TroopTrack.
+    let h = harness();
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(html.contains("href=\"/admin/annual-fees\"") && html.contains("href=\"/admin/invoices\""), "{html}");
+    assert!(!html.contains("<h2>TroopTrack</h2>") && !html.contains("href=\"/admin/members\""), "{html}");
+    assert!(!html.contains("href=\"/admin/households\""), "{html}");
+
+    let h = harness_with(CATALOG.split("annual_fee:").next().unwrap());
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(!html.contains("href=\"/admin/annual-fees\"") && !html.contains("href=\"/admin/invoices\""), "{html}");
+    assert!(html.contains("href=\"/admin/orders\""), "{html}");
+
+    let h = tt_harness().await;
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(html.contains("<h2>TroopTrack</h2>") && html.contains("href=\"/admin/members\""), "{html}");
+    assert!(html.contains("href=\"/admin/households\""), "{html}");
+}
+
+#[tokio::test]
 async fn admin_order_report_with_no_orders_says_so() {
     let h = harness();
     let (s, _, html) = admin_get(&h, "/admin/orders", true).await;
@@ -1525,7 +1590,7 @@ async fn trooptrack_page_without_partner_token_says_sync_is_off() {
     let (s, _, html) = admin_get(&h, "/admin/trooptrack", true).await;
     assert_eq!(s, StatusCode::OK);
     assert!(html.contains("TroopTrack sync is off"), "{html}");
-    assert!(!html.contains("<form"), "{html}");
+    assert!(!html.contains("action=\"/admin/trooptrack\""), "no sync form: {html}");
     let (_, _, admin) = admin_get(&h, "/admin", true).await;
     assert!(!admin.contains("/admin/trooptrack"), "{admin}");
 }
@@ -4312,4 +4377,140 @@ async fn export_preview_tags_inactive_scouts() {
     let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
     assert!(html.contains("Alex Jones <span class=\"dup\">inactive</span>"), "{html}");
     assert!(!html.contains("Robert Smith <span class=\"dup\">inactive</span>"), "{html}");
+}
+
+/// Scout 7 (Smith) paid the annual fee, linked to their TroopTrack record.
+async fn make_smith_a_paid_member(h: &Harness) {
+    let row = db::AnnualFeeRow {
+        payment_id: "af_smith".into(),
+        line_no: 0,
+        status: shared::FeeStatus::Paid,
+        review_reason: None,
+        scouting_year: "2026-2027".into(),
+        scout_first_name: "Robert".into(),
+        scout_last_name: "Smith".into(),
+        amount_cents: 5000,
+        payer_name: "Pat Smith".into(),
+        payer_email: "smith@example.com".into(),
+        stripe_session_id: "cs_smith".into(),
+        stripe_payment_intent_id: None,
+        paid_at: "2026-09-01T12:00:00Z".into(),
+    };
+    h.db
+        .call(move |c| {
+            db::insert_fee_payment(c, None, &[row], "now")?;
+            let id: i64 = c.query_row("SELECT id FROM annual_fees WHERE payment_id = 'af_smith'", [], |r| r.get(0))?;
+            assert!(db::link_manual(c, id, 7, ADMIN, "now")?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn surcharge_rows(h: &Harness) -> Vec<(i64, i64, String, i64)> {
+    h.db
+        .call(|c| {
+            c.prepare("SELECT surcharge_id, tt_user_id, invoice_number, amount_cents FROM surcharge_invoices ORDER BY invoice_number, tt_user_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn surcharges_are_extra_lines_for_every_attendee_including_annual_fee_payers() {
+    let h = export_harness().await;
+    make_smith_a_paid_member(&h).await;
+    let (_, loc) = export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=%2415", None).await;
+    assert!(loc.ends_with("notice=surcharge-added"), "{loc}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("+ surcharge: Lodging") && html.contains("15.00"), "{html}");
+    export_post(&h, "action=generate", None).await;
+    // The paid scout owes the surcharge only; the unpaid scout owes the fee and the surcharge.
+    assert_eq!(invoice_rows(&h).await.iter().map(|r| r.1).collect::<Vec<_>>(), vec![8]);
+    assert_eq!(
+        surcharge_rows(&h).await,
+        vec![(1, 7, "C1001".to_string(), 1500), (1, 8, "C1002".to_string(), 1500)]
+    );
+    let existing = stored_file(&h, 1, 1).await;
+    let new = stored_file(&h, 1, 2).await;
+    assert!(
+        existing.contains("Robert Smith: Fall Campout (9/18/2026) - surcharge: Lodging,1,15.00,15.00,09/18/2026"),
+        "{existing}"
+    );
+    assert_eq!(new.matches("Fall Camp,").count(), 2, "{new}");
+    assert!(new.contains("40.00,40.00") && new.contains("- surcharge: Lodging,1,15.00,15.00"), "{new}");
+    // Billed once only.
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.contains("notice=generated") || loc.ends_with("notice=nothing"), "{loc}");
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    // Billed surcharges cannot be removed.
+    let (_, loc) = export_post(&h, "action=delete_surcharge&surcharge_id=1", None).await;
+    assert!(loc.ends_with("notice=surcharge-billed"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 1);
+}
+
+#[tokio::test]
+async fn voiding_a_batch_makes_its_surcharges_due_again_and_numbers_are_not_reused() {
+    let h = export_harness().await;
+    make_smith_a_paid_member(&h).await;
+    export_post(&h, "action=add_surcharge&event_id=101&label=Food&amount=12.50", None).await;
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    let (_, loc) = export_post(&h, "action=void&batch_id=1&confirm=yes", None).await;
+    assert!(loc.contains("notice=voided"), "{loc}");
+    assert!(surcharge_rows(&h).await.is_empty());
+    assert!(invoice_rows(&h).await.is_empty());
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(surcharge_rows(&h).await.iter().map(|r| r.2.clone()).collect::<Vec<_>>(), vec!["C1003", "C1004"]);
+}
+
+#[tokio::test]
+async fn surcharge_input_is_validated_and_an_unbilled_one_can_be_removed() {
+    let h = export_harness().await;
+    for form in [
+        "label=&amount=5",
+        "label=Lodging&amount=0",
+        "label=Lodging&amount=-3",
+        "label=Lodging&amount=1.234",
+        "label=Lodging&amount=abc",
+        "label=Lodging&amount=20000",
+        "label=Lo%0Adging&amount=5",
+    ] {
+        let (_, loc) = export_post(&h, &format!("action=add_surcharge&event_id=101&{form}"), None).await;
+        assert!(loc.ends_with("notice=bad-surcharge"), "{form}: {loc}");
+    }
+    let (_, loc) = export_post(&h, "action=add_surcharge&event_id=999&label=Lodging&amount=5", None).await;
+    assert!(loc.ends_with("notice=bad-event"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 0);
+    export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=5", None).await;
+    let (_, loc) = export_post(&h, "action=delete_surcharge&surcharge_id=1", None).await;
+    assert!(loc.ends_with("notice=surcharge-removed"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 0);
+}
+
+#[tokio::test]
+async fn an_unbillable_campout_owes_no_fee_and_no_surcharges_until_made_billable_again() {
+    let h = export_harness().await;
+    export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=5", None).await;
+    let (_, loc) = export_post(&h, "action=mark_unbillable&event_id=101&reason=Troop%20meeting", None).await;
+    assert!(loc.ends_with("notice=marked-unbillable"), "{loc}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("Marked unbillable: Troop meeting") && html.contains("Make billable again"), "{html}");
+    assert!(html.contains("Ready (0 invoices)"), "{html}");
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.ends_with("notice=nothing"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty() && surcharge_rows(&h).await.is_empty());
+    // The old campout invoice report skips it too.
+    let (_, _, inv) = admin_get(&h, "/admin/invoices", true).await;
+    assert!(!inv.contains("Fall Campout"), "{inv}");
+    let (_, loc) = export_post(&h, "action=clear_unbillable&event_id=101", None).await;
+    assert!(loc.ends_with("notice=unbillable-cleared"), "{loc}");
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(invoice_rows(&h).await.len(), 2);
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    // Invoiced campouts cannot be marked unbillable behind the invoices' back.
+    let (_, loc) = export_post(&h, "action=mark_unbillable&event_id=101", None).await;
+    assert!(loc.ends_with("notice=unbillable-invoiced"), "{loc}");
 }
