@@ -158,7 +158,19 @@ support:
 annual_fee:
   scouting_year: "2026-2027"               # free text, 1-20 characters; stored on every payment
   amount_cents: 25000                       # per scout; the troop absorbs Stripe's fees
-  closes_at: "2027-10-31T23:59:59-04:00"   # payments rejected after this moment
+  closes_at: "2026-10-31T23:59:59-04:00"   # payments rejected after this moment
   max_scouts: 8                            # per checkout, 1-10
   note: "Covers campouts from August 2026 through June 2027."   # optional, shown on the page
   campout_rate_cents: 4000               # optional: billed per campout attended to scouts who didn't pay
+
+# QuickBooks Online invoice CSV export for campouts (optional; remove or leave commented to disable).
+# Terms must match a payment term that already exists in QBO. Invoice numbers are number_prefix plus a
+# sequence (e.g. C1001); prefix plus the number must fit QBO's 21-character limit. Each campout's QBO
+# product is picked in the app, so there is no item setting here.
+qbo_invoices:
+  terms: "Due on receipt"        # required; invoice date and due date are both the export date
+  number_prefix: "C"             # optional, default ""
+  first_number: 1001             # optional, default 1; used only when no number has been issued yet
+  note_to_customer: ""           # optional
+  snapshot_warn_days: 7          # optional, default 7; warn when the QBO customer snapshot is older
+
