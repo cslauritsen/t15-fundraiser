@@ -69,6 +69,8 @@ pub struct InvoiceLine {
     pub product_name: String,
     /// Must be positive.
     pub amount_cents: i64,
+    /// Set for a surcharge line: its label, shown in the line description.
+    pub surcharge: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,12 +230,15 @@ fn render(batch: &BatchInfo, kind: CustomerKind, seq: u32, invoices: &[&Invoice]
         for l in &inv.lines {
             total_cents += l.amount_cents;
             products.insert(l.product_name.clone());
-            let desc = format!(
+            let mut desc = format!(
                 "{}: {} ({})",
                 collapse_breaks(&l.scout_name),
                 collapse_breaks(&l.campout_title),
                 l.campout_date.format("%-m/%-d/%Y")
             );
+            if let Some(label) = &l.surcharge {
+                desc += &format!(" - surcharge: {}", collapse_breaks(label));
+            }
             let amount = money(l.amount_cents);
             w.write_record([
                 inv.invoice_no.as_str(),
@@ -289,6 +294,7 @@ mod tests {
             campout_date: date,
             product_name: product.into(),
             amount_cents: cents,
+            surcharge: None,
         }
     }
 

@@ -4378,3 +4378,139 @@ async fn export_preview_tags_inactive_scouts() {
     assert!(html.contains("Alex Jones <span class=\"dup\">inactive</span>"), "{html}");
     assert!(!html.contains("Robert Smith <span class=\"dup\">inactive</span>"), "{html}");
 }
+
+/// Scout 7 (Smith) paid the annual fee, linked to their TroopTrack record.
+async fn make_smith_a_paid_member(h: &Harness) {
+    let row = db::AnnualFeeRow {
+        payment_id: "af_smith".into(),
+        line_no: 0,
+        status: shared::FeeStatus::Paid,
+        review_reason: None,
+        scouting_year: "2026-2027".into(),
+        scout_first_name: "Robert".into(),
+        scout_last_name: "Smith".into(),
+        amount_cents: 5000,
+        payer_name: "Pat Smith".into(),
+        payer_email: "smith@example.com".into(),
+        stripe_session_id: "cs_smith".into(),
+        stripe_payment_intent_id: None,
+        paid_at: "2026-09-01T12:00:00Z".into(),
+    };
+    h.db
+        .call(move |c| {
+            db::insert_fee_payment(c, None, &[row], "now")?;
+            let id: i64 = c.query_row("SELECT id FROM annual_fees WHERE payment_id = 'af_smith'", [], |r| r.get(0))?;
+            assert!(db::link_manual(c, id, 7, ADMIN, "now")?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn surcharge_rows(h: &Harness) -> Vec<(i64, i64, String, i64)> {
+    h.db
+        .call(|c| {
+            c.prepare("SELECT surcharge_id, tt_user_id, invoice_number, amount_cents FROM surcharge_invoices ORDER BY invoice_number, tt_user_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn surcharges_are_extra_lines_for_every_attendee_including_annual_fee_payers() {
+    let h = export_harness().await;
+    make_smith_a_paid_member(&h).await;
+    let (_, loc) = export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=%2415", None).await;
+    assert!(loc.ends_with("notice=surcharge-added"), "{loc}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("+ surcharge: Lodging") && html.contains("15.00"), "{html}");
+    export_post(&h, "action=generate", None).await;
+    // The paid scout owes the surcharge only; the unpaid scout owes the fee and the surcharge.
+    assert_eq!(invoice_rows(&h).await.iter().map(|r| r.1).collect::<Vec<_>>(), vec![8]);
+    assert_eq!(
+        surcharge_rows(&h).await,
+        vec![(1, 7, "C1001".to_string(), 1500), (1, 8, "C1002".to_string(), 1500)]
+    );
+    let existing = stored_file(&h, 1, 1).await;
+    let new = stored_file(&h, 1, 2).await;
+    assert!(
+        existing.contains("Robert Smith: Fall Campout (9/18/2026) - surcharge: Lodging,1,15.00,15.00,09/18/2026"),
+        "{existing}"
+    );
+    assert_eq!(new.matches("Fall Camp,").count(), 2, "{new}");
+    assert!(new.contains("40.00,40.00") && new.contains("- surcharge: Lodging,1,15.00,15.00"), "{new}");
+    // Billed once only.
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.contains("notice=generated") || loc.ends_with("notice=nothing"), "{loc}");
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    // Billed surcharges cannot be removed.
+    let (_, loc) = export_post(&h, "action=delete_surcharge&surcharge_id=1", None).await;
+    assert!(loc.ends_with("notice=surcharge-billed"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 1);
+}
+
+#[tokio::test]
+async fn voiding_a_batch_makes_its_surcharges_due_again_and_numbers_are_not_reused() {
+    let h = export_harness().await;
+    make_smith_a_paid_member(&h).await;
+    export_post(&h, "action=add_surcharge&event_id=101&label=Food&amount=12.50", None).await;
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    let (_, loc) = export_post(&h, "action=void&batch_id=1&confirm=yes", None).await;
+    assert!(loc.contains("notice=voided"), "{loc}");
+    assert!(surcharge_rows(&h).await.is_empty());
+    assert!(invoice_rows(&h).await.is_empty());
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(surcharge_rows(&h).await.iter().map(|r| r.2.clone()).collect::<Vec<_>>(), vec!["C1003", "C1004"]);
+}
+
+#[tokio::test]
+async fn surcharge_input_is_validated_and_an_unbilled_one_can_be_removed() {
+    let h = export_harness().await;
+    for form in [
+        "label=&amount=5",
+        "label=Lodging&amount=0",
+        "label=Lodging&amount=-3",
+        "label=Lodging&amount=1.234",
+        "label=Lodging&amount=abc",
+        "label=Lodging&amount=20000",
+        "label=Lo%0Adging&amount=5",
+    ] {
+        let (_, loc) = export_post(&h, &format!("action=add_surcharge&event_id=101&{form}"), None).await;
+        assert!(loc.ends_with("notice=bad-surcharge"), "{form}: {loc}");
+    }
+    let (_, loc) = export_post(&h, "action=add_surcharge&event_id=999&label=Lodging&amount=5", None).await;
+    assert!(loc.ends_with("notice=bad-event"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 0);
+    export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=5", None).await;
+    let (_, loc) = export_post(&h, "action=delete_surcharge&surcharge_id=1", None).await;
+    assert!(loc.ends_with("notice=surcharge-removed"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 0);
+}
+
+#[tokio::test]
+async fn an_unbillable_campout_owes_no_fee_and_no_surcharges_until_made_billable_again() {
+    let h = export_harness().await;
+    export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=5", None).await;
+    let (_, loc) = export_post(&h, "action=mark_unbillable&event_id=101&reason=Troop%20meeting", None).await;
+    assert!(loc.ends_with("notice=marked-unbillable"), "{loc}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("Marked unbillable: Troop meeting") && html.contains("Make billable again"), "{html}");
+    assert!(html.contains("Ready (0 invoices)"), "{html}");
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.ends_with("notice=nothing"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty() && surcharge_rows(&h).await.is_empty());
+    // The old campout invoice report skips it too.
+    let (_, _, inv) = admin_get(&h, "/admin/invoices", true).await;
+    assert!(!inv.contains("Fall Campout"), "{inv}");
+    let (_, loc) = export_post(&h, "action=clear_unbillable&event_id=101", None).await;
+    assert!(loc.ends_with("notice=unbillable-cleared"), "{loc}");
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(invoice_rows(&h).await.len(), 2);
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    // Invoiced campouts cannot be marked unbillable behind the invoices' back.
+    let (_, loc) = export_post(&h, "action=mark_unbillable&event_id=101", None).await;
+    assert!(loc.ends_with("notice=unbillable-invoiced"), "{loc}");
+}
