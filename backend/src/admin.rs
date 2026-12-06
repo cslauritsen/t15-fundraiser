@@ -60,6 +60,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/invoices.csv", get(invoices_csv))
         .route("/admin/scout-matching", get(matching_page).post(matching_action))
         .merge(crate::admin_qbo::routes())
+        .merge(crate::admin_export::routes())
 }
 
 /// True for a POST whose `Origin` is some other site. The session cookie is SameSite=Lax, which
@@ -116,7 +117,7 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
                 "<p>Signed in as {} ({}).</p>\
                  <p><a href=\"/admin/account\">Passkeys &amp; sessions</a> | <a href=\"/admin/users\">Admins</a></p>\
                  <p><a href=\"/admin/orders\">View orders report</a></p>\
-                 <p>QuickBooks: <a href=\"/admin/qbo-customers\">customers</a> | <a href=\"/admin/qbo-products\">products</a></p>\
+                 <p>QuickBooks: <a href=\"/admin/qbo-customers\">customers</a> | <a href=\"/admin/qbo-products\">products</a> | <a href=\"/admin/qbo-export\">invoice export</a></p>\
                  <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>\
                  {fees}\
                  {tt}\
@@ -285,7 +286,7 @@ fn orders_report_html(rows: &[db::OrderRow], offset: FixedOffset) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Percent-encode a query-string value (scouting years are free text).
-fn query_escape(s: &str) -> String {
+pub(crate) fn query_escape(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
@@ -864,7 +865,7 @@ struct MatchingForm {
 }
 
 /// The configured scouting year, else the newest with fee rows.
-async fn default_fee_year(st: &AppState) -> String {
+pub(crate) async fn default_fee_year(st: &AppState) -> String {
     if let Some(c) = &st.catalog.annual_fee {
         return c.scouting_year.clone();
     }
@@ -1353,7 +1354,7 @@ fn invoices_notice(code: &str) -> Option<(bool, String)> {
 }
 
 /// The campout rate for `year`: the configured one, if `year` is the configured scouting year.
-fn campout_rate(st: &AppState, year: &str) -> Option<i64> {
+pub(crate) fn campout_rate(st: &AppState, year: &str) -> Option<i64> {
     st.catalog.annual_fee.as_ref().filter(|c| c.scouting_year == year).and_then(|c| c.campout_rate_cents)
 }
 
@@ -1612,12 +1613,15 @@ fn invoices_html(
                     Some(inv) => (
                         money(inv.amount_cents.or(rate)),
                         format!(
-                            "<span title=\"recorded by {} on {}\">{}</span> \
+                            "<span title=\"recorded by {} on {}\">{}</span>{} \
                              <form method=\"post\" action=\"/admin/invoices\" style=\"display:inline\">{}{}{}{}{}\
                              <button type=\"submit\">Clear</button></form>",
                             esc(&inv.recorded_by),
                             local_date(&inv.recorded_at, offset),
                             esc(&inv.invoice_number),
+                            inv.qbo_batch_id
+                                .map(|b| format!(" <small>(<a href=\"/admin/qbo-export?year={}#batch-{b}\">export batch {b}</a>)</small>", query_escape(year)))
+                                .unwrap_or_default(),
                             hidden("action", "clear"),
                             hidden("year", year),
                             hidden("show", show),

@@ -1042,6 +1042,8 @@ pub struct CampoutInvoice {
     pub amount_cents: Option<i64>,
     pub recorded_by: String,
     pub recorded_at: String,
+    /// The QBO export batch that generated this invoice number; None when recorded by hand.
+    pub qbo_batch_id: Option<i64>,
 }
 
 /// One campout a youth member attended, in a year they have no paid annual fee linked.
@@ -1066,7 +1068,7 @@ pub fn billable_campouts(conn: &Connection, year: &str, start_on: &str, end_on: 
                 EXISTS(SELECT 1 FROM scout_links l JOIN annual_fees f ON f.id = l.annual_fee_id
                        WHERE l.tt_user_id = u.tt_user_id AND f.scouting_year = ?1 AND f.status = 'needs_review'),
                 e.tt_event_id, e.title, e.activity_at,
-                i.invoice_number, i.amount_cents, i.recorded_by, i.recorded_at
+                i.invoice_number, i.amount_cents, i.recorded_by, i.recorded_at, i.qbo_batch_id
          FROM tt_attendance a
          JOIN tt_users u ON u.tt_user_id = a.tt_user_id AND u.member_kind = 'youth'
          JOIN tt_events e ON e.tt_event_id = a.tt_event_id
@@ -1084,6 +1086,7 @@ pub fn billable_campouts(conn: &Connection, year: &str, start_on: &str, end_on: 
                 amount_cents: r.get(10)?,
                 recorded_by: r.get(11)?,
                 recorded_at: r.get(12)?,
+                qbo_batch_id: r.get(13)?,
             }),
             None => None,
         };

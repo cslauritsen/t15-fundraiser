@@ -128,7 +128,7 @@ fn age_text(days: i64) -> String {
     }
 }
 
-fn snapshot_line(what: &str, latest: Option<&StoredUpload>, now: DateTime<Utc>, warn_days: Option<i64>) -> String {
+pub(crate) fn snapshot_line(what: &str, latest: Option<&StoredUpload>, now: DateTime<Utc>, warn_days: Option<i64>) -> String {
     let Some(u) = latest else {
         return format!("<p class=\"alert\">No {what} snapshot yet. Upload the export below.</p>");
     };
