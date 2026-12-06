@@ -93,7 +93,7 @@ fn form_page(error: Option<&str>) -> String {
              <p><label>Email <input name=\"email\" type=\"email\" autocomplete=\"username\" required></label></p>\
              <p><label>Recovery code <input name=\"code\" autocomplete=\"one-time-code\" autocapitalize=\"characters\" \
              spellcheck=\"false\" required></label></p>\
-             <p><button type=\"submit\">Sign in</button></p></form>\
+             <p><button class=\"btn-primary\" type=\"submit\">Sign in</button></p></form>\
              <p><a href=\"/admin\">Back to passkey sign-in</a></p>"
         ),
     )

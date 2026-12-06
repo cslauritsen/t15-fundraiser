@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin", get(admin_page))
         .route("/admin/logout", post(admin_logout))
         .route("/admin/nav.js", get(nav_js))
+        .route("/admin/admin.css", get(admin_css))
         .route("/admin/export.csv", get(admin_export))
         .route("/admin/orders", get(orders_page))
         .route("/admin/annual-fees", get(annual_fees_page))
@@ -83,12 +84,23 @@ pub(crate) fn page(status: axum::http::StatusCode, body: impl Into<String>) -> R
     (status, Html(body.into())).into_response()
 }
 
+/// Head markup shared by every admin page: the viewport and the Tailwind-built stylesheet
+/// (`backend/assets/admin.css`, see the README there), served at `/admin/admin.css`.
 pub(crate) const ADMIN_STYLE: &str = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-<style>body{font-family:system-ui,sans-serif;margin:1rem;line-height:1.4;color:#1d2521}\
-.scroll{overflow-x:auto}table{border-collapse:collapse;margin:.5rem 0}\
-th,td{border:1px solid #d6dbd4;padding:.3rem .6rem;text-align:left;vertical-align:top}\
-td.n{text-align:right}th{background:#eef0ec}.alert{color:#b3261e;font-weight:700}\
-.dup{color:#8a5a00;font-weight:600}a{color:#1f5c3a}</style>";
+<link rel=\"stylesheet\" href=\"/admin/admin.css\">";
+
+const ADMIN_CSS: &str = include_str!("../assets/admin.css");
+
+async fn admin_css() -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        ADMIN_CSS,
+    )
+        .into_response()
+}
 
 /// Which optional features are configured, so the navigation only offers pages that work.
 #[derive(Clone, Copy)]
@@ -132,7 +144,7 @@ fn admin_nav() -> String {
     }
     h += "<h2>Security</h2><a href=\"/admin/account\">Passkeys &amp; sessions</a>\
           <a href=\"/admin/users\">Admins</a>\
-          <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\">Log out</button></form></nav>\
+          <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\" class=\"btn-subtle\">Log out</button></form></nav>\
           <script src=\"/admin/nav.js\" defer></script>";
     h
 }
@@ -152,23 +164,10 @@ async fn nav_js() -> Response {
         .into_response()
 }
 
-const NAV_STYLE: &str = "<style>\
-.shell{display:flex;gap:1.5rem;align-items:flex-start}\
-nav.side{flex:0 0 13rem;position:sticky;top:1rem;display:flex;flex-direction:column;gap:.1rem}\
-nav.side h2{font-size:.75rem;text-transform:uppercase;letter-spacing:.05em;color:#5b665f;margin:1rem 0 .2rem}\
-nav.side a{padding:.25rem .5rem;border-radius:.3rem;text-decoration:none}\
-nav.side a:hover{background:#eef0ec}\
-nav.side a[aria-current]{background:#dfe9e2;font-weight:700}\
-nav.side a.home{font-weight:700}\
-nav.side form{margin-top:1rem}\
-main.content{flex:1;min-width:0}\
-@media(max-width:700px){.shell{flex-direction:column;gap:0}nav.side{position:static;flex:none;width:100%;flex-direction:row;flex-wrap:wrap;gap:.2rem .5rem}\
-nav.side h2{width:100%;margin:.5rem 0 0}}</style>";
-
 /// The HTML of a signed-in admin page: the navigation column beside `body`.
 pub(crate) fn admin_shell(title: &str, body: &str) -> String {
     format!(
-        "<!doctype html><title>{}</title>{ADMIN_STYLE}{NAV_STYLE}<div class=\"shell\">{}<main class=\"content\">{body}</main></div>",
+        "<!doctype html><title>{}</title>{ADMIN_STYLE}<div class=\"shell\">{}<main class=\"content\">{body}</main></div>",
         html_escape(title),
         admin_nav(),
     )
@@ -272,7 +271,7 @@ fn greenery_summary_html(rows: &[db::OrderRow], closes_at: &DateTime<FixedOffset
         h += "</table>";
     }
     h += "<p><a href=\"/admin/orders\">View orders report</a></p>\
-          <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>";
+          <p><a class=\"btn\" href=\"/admin/export.csv\">Download orders CSV</a></p>";
     h
 }
 
@@ -408,7 +407,7 @@ fn orders_report_html(rows: &[db::OrderRow], offset: FixedOffset) -> String {
         h += "</table></div>";
     }
 
-    h += "<p><a href=\"/admin/export.csv\">Download orders CSV</a></p><p><a href=\"/admin\">Back to admin</a></p>";
+    h += "<p><a class=\"btn\" href=\"/admin/export.csv\">Download orders CSV</a></p><p><a href=\"/admin\">Back to admin</a></p>";
     h
 }
 
@@ -457,7 +456,7 @@ fn fee_admin_section(cfg: &crate::catalog::AnnualFeeConfig, summary: &db::Annual
     format!(
         "<h2>Annual camping fees {}</h2>{}{}\
          <p><a href=\"/admin/annual-fees\">View annual fee report</a></p>\
-         <p><a href=\"/admin/annual-fees.csv\">Download annual fees CSV</a></p>",
+         <p><a class=\"btn\" href=\"/admin/annual-fees.csv\">Download annual fees CSV</a></p>",
         html_escape(&cfg.scouting_year),
         fee_summary_table(summary),
         closing_line(cfg, open),
@@ -608,7 +607,7 @@ fn fee_report_html(
     }
 
     h += &format!(
-        "<p><a href=\"/admin/annual-fees.csv?year={}\">Download CSV for {}</a></p><p><a href=\"/admin\">Back to admin</a></p>",
+        "<p><a class=\"btn\" href=\"/admin/annual-fees.csv?year={}\">Download CSV for {}</a></p><p><a href=\"/admin\">Back to admin</a></p>",
         query_escape(year),
         esc(year)
     );
@@ -847,7 +846,7 @@ fn trooptrack_html(
         Some(TtNotice::Error(msg)) => h += &format!("<p class=\"alert\">{}</p>", esc(msg)),
         Some(TtNotice::Synced { run, youth, unknown, types_seen, hh }) => {
             h += &format!(
-                "<p><strong>Synced.</strong> {} members ({youth} youth), {} events, {} attendees.</p>",
+                "<p class=\"notice\"><strong>Synced.</strong> {} members ({youth} youth), {} events, {} attendees.</p>",
                 run.users, run.events, run.attendees
             );
             h += &format!(
@@ -905,7 +904,7 @@ fn trooptrack_html(
              <p><label>From <input name=\"start_on\" type=\"date\" required value=\"{}\"></label> \
                 <label>to <input name=\"end_on\" type=\"date\" required value=\"{}\"></label></p>\
              <p><label>Event types (comma-separated; blank for all)<br><input name=\"event_types\" size=\"40\" value=\"{}\"></label></p>\
-             <p><button type=\"submit\">Sync from TroopTrack</button></p>\
+             <p><button class=\"btn-primary\" type=\"submit\">Sync from TroopTrack</button></p>\
              <p><small>Your TroopTrack password is used once, to sign in for this sync, and is not saved. \
              Syncing now also fetches every member's households, so it takes longer: a few minutes.</small></p>\
              </form>",
@@ -1685,7 +1684,7 @@ fn invoices_html(
             .unwrap_or_default(),
     );
     h += &format!(
-        "<p>{} · <a href=\"/admin/invoices.csv?year={}\">Download CSV</a></p>",
+        "<p>{} · <a class=\"btn\" href=\"/admin/invoices.csv?year={}\">Download CSV</a></p>",
         if show == "all" {
             format!("Showing everyone. <a href=\"{}\">Show only scouts with campouts to invoice</a>", invoices_url(year, "due", None))
         } else {
@@ -1720,7 +1719,7 @@ fn invoices_html(
                 format!(
                     "<form id=\"inv-{uid}\" method=\"post\" action=\"/admin/invoices\">{}{}{}{}\
                      <input name=\"invoice_number\" required maxlength=\"{MAX_INVOICE_NUMBER}\" size=\"10\" placeholder=\"Invoice #\"> \
-                     <button type=\"submit\">Record for checked</button></form>",
+                     <button class=\"btn-primary\" type=\"submit\">Record for checked</button></form>",
                     hidden("action", "record"),
                     hidden("year", year),
                     hidden("show", show),
@@ -1746,7 +1745,7 @@ fn invoices_html(
                         format!(
                             "<span title=\"recorded by {} on {}\">{}</span>{} \
                              <form method=\"post\" action=\"/admin/invoices\" style=\"display:inline\">{}{}{}{}{}\
-                             <button type=\"submit\">Clear</button></form>",
+                             <button class=\"btn-subtle\" type=\"submit\">Clear</button></form>",
                             esc(&inv.recorded_by),
                             local_date(&inv.recorded_at, offset),
                             esc(&inv.invoice_number),

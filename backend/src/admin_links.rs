@@ -198,7 +198,7 @@ impl<'a> LinkView<'a> {
         format!(
             "<form method=\"post\" action=\"/admin/households/link\"><input type=\"hidden\" name=\"action\" value=\"confirm\">\
              <input type=\"hidden\" name=\"tt_household_id\" value=\"{hid}\"><input type=\"hidden\" name=\"customer_id\" value=\"{}\">\
-             {check}<button type=\"submit\">Confirm this customer</button></form>",
+             {check}<button class=\"btn-primary\" type=\"submit\">Confirm this customer</button></form>",
             c.id
         )
     }
@@ -293,7 +293,7 @@ impl<'a> LinkView<'a> {
             }
             h += &format!(
                 "<form method=\"post\" action=\"/admin/households/link\"><input type=\"hidden\" name=\"action\" value=\"unlink\">\
-                 <input type=\"hidden\" name=\"tt_household_id\" value=\"{hid}\"><button type=\"submit\">Unlink</button></form>"
+                 <input type=\"hidden\" name=\"tt_household_id\" value=\"{hid}\"><button class=\"btn-danger\" type=\"submit\">Unlink</button></form>"
             );
         }
         let open = matches!(status, LinkStatus::Unlinked | LinkStatus::Broken)
@@ -339,7 +339,7 @@ fn new_form_html(hid: i64, name: &str, confirm_similar: bool) -> String {
         "<form method=\"post\" action=\"/admin/households/link\"><input type=\"hidden\" name=\"action\" value=\"new\">\
          <input type=\"hidden\" name=\"tt_household_id\" value=\"{hid}\">{}\
          <label>Create new customer in QuickBooks, named <input type=\"text\" name=\"new_name\" value=\"{}\" size=\"40\"></label> \
-         <button type=\"submit\">Use this new name</button></form>",
+         <button class=\"btn-primary\" type=\"submit\">Use this new name</button></form>",
         if confirm_similar { "<input type=\"hidden\" name=\"confirm_similar\" value=\"1\">" } else { "" },
         html_escape(name)
     )

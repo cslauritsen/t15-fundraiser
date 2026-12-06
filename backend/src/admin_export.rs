@@ -901,9 +901,9 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
                      <input type=\"hidden\" name=\"event_id\" value=\"{id}\">\
                      <select class=\"prod\" name=\"product\">{opts}</select> \
                      <label><input type=\"checkbox\" name=\"share_ok\" value=\"1\"> another campout may use the same product</label> \
-                     <button type=\"submit\" name=\"action\" value=\"set_product\">Save</button>{clear}</form>",
+                     <button class=\"btn-primary\" type=\"submit\" name=\"action\" value=\"set_product\">Save</button>{clear}</form>",
                     y = esc(year),
-                    clear = if current.is_some() { " <button type=\"submit\" name=\"action\" value=\"clear_product\">Clear</button>" } else { "" },
+                    clear = if current.is_some() { " <button class=\"btn-subtle\" type=\"submit\" name=\"action\" value=\"clear_product\">Clear</button>" } else { "" },
                 )
             };
             h += &format!(
@@ -1022,7 +1022,7 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
     h += &format!(
         "<form method=\"post\" action=\"/admin/qbo-export\"><input type=\"hidden\" name=\"year\" value=\"{}\">\
          <input type=\"hidden\" name=\"action\" value=\"generate\"><input type=\"hidden\" name=\"preview_hash\" value=\"{}\">{}\
-         <button type=\"submit\"{}>Generate invoice files</button> Generating assigns invoice numbers and marks these campouts invoiced.</form>",
+         <button class=\"btn-primary\" type=\"submit\"{}>Generate invoice files</button> Generating assigns invoice numbers and marks these campouts invoiced.</form>",
         esc(year),
         preview_hash(&d.preview.ready),
         if d.unlinked_fees > 0 {
@@ -1093,7 +1093,7 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
                 "<form method=\"post\" action=\"/admin/qbo-export\"><input type=\"hidden\" name=\"year\" value=\"{}\">\
                  <input type=\"hidden\" name=\"action\" value=\"void\"><input type=\"hidden\" name=\"batch_id\" value=\"{}\">\
                  <label><input type=\"checkbox\" name=\"confirm\" value=\"yes\"> I understand: this makes the batch's campouts due again; \
-                 its invoice numbers are not reused</label> <button type=\"submit\">Void batch {}</button></form>",
+                 its invoice numbers are not reused</label> <button class=\"btn-danger\" type=\"submit\">Void batch {}</button></form>",
                 esc(year),
                 b.id,
                 b.id

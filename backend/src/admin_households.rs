@@ -198,7 +198,7 @@ fn households_html(
     let mut h = String::from("<h1>Households</h1>");
     match notice {
         Some((true, m)) => h += &format!("<p class=\"alert\">{}</p>", esc(m)),
-        Some((false, m)) => h += &format!("<p><strong>{}</strong></p>", esc(m)),
+        Some((false, m)) => h += &format!("<p class=\"notice\"><strong>{}</strong></p>", esc(m)),
         None => {}
     }
     if households.is_empty() {
@@ -245,7 +245,7 @@ fn households_html(
             let clear = if chosen.is_some() {
                 format!(
                     "<form method=\"post\" action=\"/admin/households\"><input type=\"hidden\" name=\"tt_user_id\" value=\"{id}\">\
-                     <input type=\"hidden\" name=\"action\" value=\"clear\"><button type=\"submit\">Clear</button></form>"
+                     <input type=\"hidden\" name=\"action\" value=\"clear\"><button class=\"btn-subtle\" type=\"submit\">Clear</button></form>"
                 )
             } else {
                 String::new()
@@ -253,7 +253,7 @@ fn households_html(
             h += &format!(
                 "<tr id=\"s{id}\"><td>{}{}{state}</td><td><form method=\"post\" action=\"/admin/households\">\
                  <input type=\"hidden\" name=\"tt_user_id\" value=\"{id}\"><input type=\"hidden\" name=\"action\" value=\"set\">\
-                 {radios}<button type=\"submit\">Save</button></form></td><td>{clear}</td></tr>",
+                 {radios}<button class=\"btn-primary\" type=\"submit\">Save</button></form></td><td>{clear}</td></tr>",
                 esc(&name_of(id)),
                 if m.active { "" } else { " (inactive)" },
             );

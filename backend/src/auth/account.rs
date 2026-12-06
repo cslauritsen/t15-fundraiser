@@ -106,7 +106,7 @@ fn notice_for(code: &str, remaining_codes: i64) -> Option<(bool, String)> {
 fn notice_html(code: Option<&str>, remaining_codes: i64) -> String {
     match code.and_then(|c| notice_for(c, remaining_codes)) {
         Some((true, text)) => format!("<p class=\"alert\" role=\"alert\">{}</p>", html_escape(&text)),
-        Some((false, text)) => format!("<p role=\"status\"><strong>{}</strong></p>", html_escape(&text)),
+        Some((false, text)) => format!("<p class=\"notice\" role=\"status\"><strong>{}</strong></p>", html_escape(&text)),
         None => String::new(),
     }
 }
@@ -192,7 +192,7 @@ async fn account_page(State(st): State<AppState>, me: AdminSession, Query(q): Qu
         } else {
             format!(
                 "<form method=\"post\" action=\"/admin/account/passkeys/{}/remove\" data-step-up>\
-                 <button type=\"submit\">Remove</button></form>",
+                 <button class=\"btn-danger\" type=\"submit\">Remove</button></form>",
                 p.id
             )
         };
@@ -236,7 +236,7 @@ async fn account_page(State(st): State<AppState>, me: AdminSession, Query(q): Qu
     }
     let revoke_others = if others > 0 {
         "<form method=\"post\" action=\"/admin/account/sessions/revoke-others\">\
-         <button type=\"submit\">Sign out everywhere else</button></form>"
+         <button class=\"btn-danger\" type=\"submit\">Sign out everywhere else</button></form>"
     } else {
         ""
     };
@@ -248,7 +248,7 @@ async fn account_page(State(st): State<AppState>, me: AdminSession, Query(q): Qu
          <h3>Add a passkey</h3>\
          <form method=\"post\" data-passkey-register data-start-url=\"/admin/account/passkeys/start\" data-finish-url=\"/admin/account/passkeys/finish\">\
          <label>Name <input name=\"nickname\" maxlength=\"{MAX_NICKNAME_CHARS}\" placeholder=\"e.g. Work laptop\"></label> \
-         <button type=\"submit\">Add a passkey</button> <span class=\"alert\" data-passkey-error role=\"alert\"></span></form>\
+         <button class=\"btn-primary\" type=\"submit\">Add a passkey</button> <span class=\"alert\" data-passkey-error role=\"alert\"></span></form>\
          <h2>Recovery codes</h2><p>You have {codes} unused recovery code{plural}.</p>{codes_warning}\
          <form method=\"post\" action=\"/admin/account/recovery-codes\" data-step-up>\
          <p>Regenerating makes a new set. The old codes stop working.</p>\
@@ -454,7 +454,7 @@ async fn users_page(State(st): State<AppState>, me: AdminSession, Query(q): Quer
         } else if u.is_disabled() {
             format!("<form method=\"post\" action=\"/admin/users/{}/enable\" data-step-up><button type=\"submit\">Re-enable</button></form>", u.id)
         } else {
-            format!("<form method=\"post\" action=\"/admin/users/{}/disable\" data-step-up><button type=\"submit\">Disable</button></form>", u.id)
+            format!("<form method=\"post\" action=\"/admin/users/{}/disable\" data-step-up><button class=\"btn-danger\" type=\"submit\">Disable</button></form>", u.id)
         };
         rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td><td>{}</td><td>{status}</td><td>{action}</td></tr>",
@@ -472,7 +472,7 @@ async fn users_page(State(st): State<AppState>, me: AdminSession, Query(q): Quer
             InvitationStatus::Pending => (
                 "Pending",
                 format!(
-                    "<form method=\"post\" action=\"/admin/users/invitations/{}/revoke\" data-step-up><button type=\"submit\">Revoke</button></form>",
+                    "<form method=\"post\" action=\"/admin/users/invitations/{}/revoke\" data-step-up><button class=\"btn-danger\" type=\"submit\">Revoke</button></form>",
                     i.id
                 ),
             ),
@@ -502,7 +502,7 @@ async fn users_page(State(st): State<AppState>, me: AdminSession, Query(q): Quer
          <p><label>Email <input type=\"email\" name=\"email\" required></label></p>\
          <p><label>Name <input name=\"display_name\" required maxlength=\"80\"></label></p>\
          <p class=\"alert\">Inviting the email of an existing admin replaces their passkeys and recovery codes and signs them out everywhere.</p>\
-         <button type=\"submit\">Create invitation</button></form>\
+         <button class=\"btn-primary\" type=\"submit\">Create invitation</button></form>\
          <h2>Invitations</h2>{invitations_html}\
          <script src=\"/admin/webauthn.js\" defer></script>",
         notice = notice_html(q.notice.as_deref(), 0),

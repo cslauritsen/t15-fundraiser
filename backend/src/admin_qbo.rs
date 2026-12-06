@@ -150,7 +150,7 @@ fn upload_form(action: &str, what: &str, hint: &str) -> String {
         "<h2>Upload {what}</h2><p>{hint} Accepts .xlsx or .csv, up to 5 MB. An upload replaces the view of what exists; \
          nothing is deleted.</p>\
          <form method=\"post\" action=\"{action}\" enctype=\"multipart/form-data\">\
-         <input type=\"file\" name=\"file\" accept=\".xlsx,.csv\" required> <button type=\"submit\">Upload</button></form>"
+         <input type=\"file\" name=\"file\" accept=\".xlsx,.csv\" required> <button class=\"btn-primary\" type=\"submit\">Upload</button></form>"
     )
 }
 
@@ -166,7 +166,7 @@ fn notice_html(n: Option<(bool, String)>) -> String {
     match n {
         None => String::new(),
         Some((true, m)) => format!("<p class=\"alert\">{}</p>", html_escape(&m)),
-        Some((false, m)) => format!("<p><strong>{}</strong></p>", html_escape(&m)),
+        Some((false, m)) => format!("<p class=\"notice\"><strong>{}</strong></p>", html_escape(&m)),
     }
 }
 
