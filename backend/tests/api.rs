@@ -4216,9 +4216,9 @@ async fn export_posts_check_origin_and_session_and_are_audited_without_names() {
         .clone();
     export_post(&h, "action=set_product&event_id=102&product=Klondike", None).await;
     export_post(&h, "action=generate", None).await;
+    admin_get(&h, "/admin/qbo-export/file/1/1", true).await;
     export_post(&h, "action=void&batch_id=1&confirm=yes", None).await;
     export_post(&h, "action=clear_product&event_id=102", None).await;
-    admin_get(&h, "/admin/qbo-export/file/1/1", true).await;
     let log: String = String::from_utf8(buf.0.lock().unwrap().clone())
         .unwrap()
         .lines()

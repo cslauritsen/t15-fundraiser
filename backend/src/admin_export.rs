@@ -863,8 +863,9 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
                     String::new()
                 };
                 h += &format!(
-                    "<tr>{first}<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td></tr>",
-                    format!("{}{}", esc(&l.scout_name), if l.active { "" } else { " <span class=\"dup\">inactive</span>" }),
+                    "<tr>{first}<td>{}{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td></tr>",
+                    esc(&l.scout_name),
+                    if l.active { "" } else { " <span class=\"dup\">inactive</span>" },
                     esc(&l.title),
                     l.date,
                     esc(&l.product),
