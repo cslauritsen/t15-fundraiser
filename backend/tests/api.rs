@@ -3093,3 +3093,212 @@ mod invites {
         assert!(stored.iter().all(|s| !new.contains(s)));
     }
 }
+
+// ---- QuickBooks customer and product snapshots -------------------------------------------------
+
+/// An invented customer export in the real layout: titles, blank row, header in B-G, timestamp footer.
+fn qbo_customers_xlsx(rows: &[(&str, &str)]) -> Vec<u8> {
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.write_string(0, 0, "Troop 99").unwrap();
+    ws.write_string(1, 0, "Customer Contact List").unwrap();
+    for (c, l) in ["Customer", "Phone Numbers", "Email", "Full Name", "Billing Address", "Shipping Address"].iter().enumerate() {
+        ws.write_string(3, c as u16 + 1, *l).unwrap();
+    }
+    for (i, (name, email)) in rows.iter().enumerate() {
+        ws.write_string(i as u32 + 4, 1, *name).unwrap();
+        if !email.is_empty() {
+            ws.write_string(i as u32 + 4, 3, *email).unwrap();
+        }
+    }
+    ws.write_string(rows.len() as u32 + 5, 0, " Saturday, December 05, 2026 08:46 PM GMT-05:00").unwrap();
+    wb.save_to_buffer().unwrap()
+}
+
+async fn qbo_upload(h: &Harness, path: &str, file: Option<&[u8]>, origin: Option<&str>) -> (StatusCode, String, String) {
+    let boundary = "XBOUNDARYX";
+    let mut body: Vec<u8> = Vec::new();
+    match file {
+        Some(f) => {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"export.xlsx\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(f);
+            body.extend_from_slice(b"\r\n");
+        }
+        None => body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n").as_bytes()),
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(body)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, loc, text)
+}
+
+#[tokio::test]
+async fn qbo_customer_upload_reconciles_and_proposes_renames_without_relinking() {
+    let h = harness();
+    let (s, headers, _) = admin_get(&h, "/admin/qbo-customers", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+    let (_, _, admin) = admin_get(&h, "/admin", true).await;
+    assert!(admin.contains("/admin/qbo-customers") && admin.contains("/admin/qbo-products"), "{admin}");
+    let (_, headers, html) = admin_get(&h, "/admin/qbo-customers", true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("No customer snapshot yet"), "{html}");
+
+    let names = [
+        ("Pat Smith (Alex)", "pat@example.org"),
+        ("Smith, Pat", "pat@example.org, sam@example.org"),
+        ("Pat/Sam Jones (Robin)", ""),
+        ("Pat O'Neil (Jo)", ""),
+        ("Zoë  Müller 2", ""),
+    ];
+    let (s, loc, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&qbo_customers_xlsx(&names)), None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/qbo-customers?notice=uploaded:5:0:0"));
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Uploaded: 5 added, 0 gone, 0 returned"), "{html}");
+    assert!(html.contains("report stamped Saturday, December 05, 2026"), "{html}");
+    // Names survive upload, storage and listing byte for byte.
+    let stored: Vec<String> = h.db.call(|c| Ok(db::list_qbo_customers(c)?.into_iter().map(|c| c.display_name).collect())).await.unwrap();
+    for (n, _) in names {
+        assert!(stored.iter().any(|s| s == n), "{n} in {stored:?}");
+    }
+    let (_, _, html) = admin_get(&h, "/admin/qbo-customers?q=o%27neil", true).await;
+    assert!(html.contains("1 shown") && !html.contains("<td>Zoë"), "{html}");
+
+    // Link a household to "Pat Smith (Alex)", then re-upload without it but with a renamed customer
+    // that shares the stored email.
+    h.db.call(|c| {
+        let snap = db::TtSnapshot {
+            users: vec![db::TtUser { tt_user_id: 7, first_name: "Alex".into(), last_name: "Smith".into(), kind: db::MemberKind::Youth }],
+            events: vec![],
+            attendance: vec![],
+        };
+        let run = db::TtSyncRun {
+            synced_by: ADMIN.into(),
+            synced_at: "2026-10-20T00:00:00Z".into(),
+            start_on: "2026-08-01".into(),
+            end_on: "2027-07-31".into(),
+            event_types: "Campout".into(),
+            users: 1,
+            events: 0,
+            attendees: 0,
+        };
+        db::store_tt_snapshot(c, &snap, &run)?;
+        let hh = db::TtHousehold {
+            tt_household_id: 55,
+            name: "Smith household".into(),
+            line1: String::new(),
+            line2: String::new(),
+            city: String::new(),
+            state: String::new(),
+            zip_code: String::new(),
+        };
+        db::replace_household_memberships(c, 7, &[hh], "2026-10-20T00:00:00Z")?;
+        db::set_household_customer(
+            c,
+            &db::HouseholdCustomer {
+                tt_household_id: 55,
+                display_name: "Pat Smith (Alex)".into(),
+                email_at_link: "pat@example.org".into(),
+                state: db::LinkState::Linked,
+                confirmed_by: ADMIN.into(),
+                confirmed_at: "2026-10-21T00:00:00Z".into(),
+                members_at_link: "7".into(),
+            },
+        )
+    })
+    .await
+    .unwrap();
+    let next = [("Pat Smith-Rivera (Alex)", "PAT@example.org"), ("Pat/Sam Jones (Robin)", ""), ("Pat O'Neil (Jo)", ""), ("Brand New", "")];
+    let (_, loc, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&qbo_customers_xlsx(&next)), None).await;
+    assert!(loc.ends_with("notice=uploaded:2:3:0"), "{loc}");
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Smith household") && html.contains("Pat Smith (Alex)"), "{html}");
+    assert!(
+        html.contains("Possible rename") && html.contains("Pat Smith-Rivera (Alex)") && html.contains("shares the email address pat@example.org"),
+        "{html}"
+    );
+    // Proposal only: the link is unchanged and the old customer is kept, marked missing.
+    let link = h.db.call(|c| db::get_household_customer(c, 55)).await.unwrap().unwrap();
+    assert_eq!(link.display_name, "Pat Smith (Alex)");
+    assert!(html.contains("missing"), "{html}");
+
+    // Returned: the old names come back, so nothing linked is missing any more.
+    let (_, loc, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&qbo_customers_xlsx(&names)), None).await;
+    assert!(loc.ends_with("notice=uploaded:0:2:3"), "{loc}");
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("No linked customer is missing"), "{html}");
+}
+
+#[tokio::test]
+async fn qbo_uploads_refuse_bad_origin_bad_files_and_oversize() {
+    let h = harness();
+    let good = qbo_customers_xlsx(&[("Pat Smith (Alex)", "")]);
+    let (s, _, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&good), Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, html) = qbo_upload(&h, "/admin/qbo-customers", None, None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(html.contains("Choose a file"), "{html}");
+    // Malformed: not a report, a corrupt xlsx, duplicate names.
+    let (s, _, html) = qbo_upload(&h, "/admin/qbo-customers", Some(b"hello,world\n1,2\n"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(html.contains("No header row") && html.contains("Nothing was changed"), "{html}");
+    let (s, _, _) = qbo_upload(&h, "/admin/qbo-customers", Some(b"PK\x03\x04 not really"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let dup = qbo_customers_xlsx(&[("Pat Smith", ""), ("Pat Smith", "")]);
+    let (s, _, html) = qbo_upload(&h, "/admin/qbo-customers", Some(&dup), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(html.contains("&quot;Pat Smith&quot;") && html.contains("more than once"), "{html}");
+    // Oversize.
+    let big = vec![b'a'; 5 * 1024 * 1024 + 1];
+    let (s, _, html) = qbo_upload(&h, "/admin/qbo-customers", Some(&big), None).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(html.contains("larger than 5 MB"), "{html}");
+    let huge = vec![b'a'; 6 * 1024 * 1024];
+    let (s, _, _) = qbo_upload(&h, "/admin/qbo-products", Some(&huge), None).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    // Nothing was stored by any refusal, and a good file still works afterwards.
+    let n = h.db.call(|c| Ok(db::list_qbo_customers(c)?.len())).await.unwrap();
+    assert_eq!(n, 0);
+    let (s, _, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&good), None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn qbo_product_upload_shows_summary_search_and_rate_differences() {
+    let catalog = CATALOG.replace("max_scouts: 3", "max_scouts: 3\n  campout_rate_cents: 4000");
+    let h = harness_with(&catalog);
+    let sample = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/Troop 15_Product_Service List.csv")).unwrap();
+    let (s, loc, _) = qbo_upload(&h, "/admin/qbo-products", Some(&sample), None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/qbo-products?notice=uploaded:112:0:0"));
+    let (_, headers, html) = admin_get(&h, &loc, true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("Uploaded: 112 added, 0 gone, 0 returned"), "{html}");
+    assert!(html.contains("Products (112)") && html.contains("adkdep"), "{html}");
+    assert!(html.contains("differs from campout rate") && html.contains("$40.00"), "{html}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-products?q=adkdep", true).await;
+    assert!(html.contains("1 shown"), "{html}");
+    // Re-upload with two products: the rest are gone.
+    let two = "Product/Service full name,Type\r\nadkdep,Service\r\nNew Camp,Service\r\n";
+    let (_, loc, _) = qbo_upload(&h, "/admin/qbo-products", Some(two.as_bytes()), None).await;
+    assert!(loc.ends_with("notice=uploaded:1:111:0"), "{loc}");
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Gone (111)") && html.contains("Added (1)"), "{html}");
+    // Names with a colon or surrounding spaces are stored verbatim and flagged.
+    let odd = "Product/Service full name,Type\r\n Padded ,Service\r\nCamps:Spring,Service\r\n";
+    qbo_upload(&h, "/admin/qbo-products", Some(odd.as_bytes()), None).await;
+    let (_, _, html) = admin_get(&h, "/admin/qbo-products", true).await;
+    assert!(html.contains("<td> Padded </td>") && html.contains("name has surrounding spaces"), "{html}");
+    assert!(html.contains("Camps:Spring") && html.contains("name contains a colon"), "{html}");
+}
