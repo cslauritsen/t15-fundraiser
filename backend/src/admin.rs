@@ -55,6 +55,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/trooptrack", get(trooptrack_page).post(trooptrack_sync))
         .route("/admin/members", get(members_page).post(members_action))
         .route("/admin/households", get(admin_households::households_page).post(admin_households::households_action))
+        .route("/admin/households/link", post(crate::admin_links::link_action))
         .route("/admin/invoices", get(invoices_page).post(invoices_action))
         .route("/admin/invoices.csv", get(invoices_csv))
         .route("/admin/scout-matching", get(matching_page).post(matching_action))

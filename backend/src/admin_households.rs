@@ -7,7 +7,7 @@
 //! Households come from the TroopTrack sync (`trooptrack::sync`) and are not edited here; the
 //! only thing this page stores is the billing choice (see `prompts/qbo_invoice_import.prompt.md`
 //! section 4). The customer link per household (section 6) is added to the household table
-//! later: look for `CUSTOMER LINK COLUMN` in `households_html`.
+//! in the last column of `households_html`, implemented in `admin_links`.
 
 use crate::admin::{foreign_origin, html_escape, page, private_page};
 use crate::auth::AdminSession;
@@ -53,6 +53,9 @@ pub fn store_sync_households(conn: &mut Connection, data: &HouseholdData, now: &
 #[derive(Deserialize)]
 pub(crate) struct HouseholdsQuery {
     notice: Option<String>,
+    /// Household whose customer search is open, and the search text (see `admin_links`).
+    find: Option<i64>,
+    q: Option<String>,
 }
 
 fn notice_for(code: &str) -> Option<(bool, &'static str)> {
@@ -62,7 +65,7 @@ fn notice_for(code: &str) -> Option<(bool, &'static str)> {
         "not-member" => (true, "That scout is not in that household (TroopTrack may have changed); the page has been refreshed."),
         "not-needed" => (true, "That scout is in fewer than two households, so there is nothing to choose."),
         "not-found" => (true, "That scout had no billing choice to clear."),
-        _ => return None,
+        other => return crate::admin_links::notice_for(other),
     })
 }
 
@@ -82,10 +85,10 @@ pub(crate) async fn households_page(
                     choices.insert(ch.tt_user_id, ch.tt_household_id);
                 }
             }
-            Ok((households, members, choices, db::last_tt_sync(c)?.is_some()))
+            Ok((households, members, choices, db::last_tt_sync(c)?.is_some(), crate::admin_links::load(c)?))
         })
         .await;
-    let (households, members, choices, synced) = match loaded {
+    let (households, members, choices, synced, links) = match loaded {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("admin: loading households failed: {e:#}");
@@ -94,7 +97,9 @@ pub(crate) async fn households_page(
     };
     tracing::info!(email, households = households.len(), "admin viewed households");
     let notice = q.notice.as_deref().and_then(notice_for);
-    private_page("Households", &households_html(&households, &members, &choices, synced, notice))
+    let search = q.find.map(|h| (h, q.q.clone().unwrap_or_default()));
+    let view = crate::admin_links::LinkView::new(&links, &households, &members, search);
+    private_page("Households", &households_html(&households, &members, &choices, synced, notice, &view))
 }
 
 #[derive(Deserialize)]
@@ -173,6 +178,7 @@ fn households_html(
     choices: &HashMap<i64, i64>,
     synced: bool,
     notice: Option<(bool, &str)>,
+    links: &crate::admin_links::LinkView,
 ) -> String {
     let esc = |s: &str| html_escape(s);
     let by_id: HashMap<i64, &db::MemberRow> = members.iter().map(|m| (m.user.tt_user_id, m)).collect();
@@ -279,8 +285,10 @@ fn households_html(
     let adult_only = households.iter().filter(|hm| !hm.member_ids.is_empty()).count() - with_youth.len();
     h += &format!("<h2>Households with a youth member ({})</h2>", with_youth.len());
     if !with_youth.is_empty() {
-        // CUSTOMER LINK COLUMN: task 4 adds a header cell here and a cell per row below.
-        h += "<div class=\"scroll\"><table><tr><th>Household</th><th>Address</th><th>Members</th></tr>";
+        h += &format!(
+            "<div class=\"scroll\"><table><tr><th>Household</th><th>Address</th><th>Members</th>{}</tr>",
+            crate::admin_links::HEADER
+        );
         for hm in with_youth {
             let hid = hm.household.tt_household_id;
             let mut cell = String::new();
@@ -304,9 +312,10 @@ fn households_html(
                 );
             }
             h += &format!(
-                "<tr id=\"h{hid}\"><td>{}</td><td>{}</td><td>{cell}</td></tr>",
+                "<tr id=\"h{hid}\"><td>{}</td><td>{}</td><td>{cell}</td><td>{}</td></tr>",
                 esc(&household_name(&hm.household)),
                 esc(&address(&hm.household)),
+                links.cell(hm),
             );
         }
         h += "</table></div>";

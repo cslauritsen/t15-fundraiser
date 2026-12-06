@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod admin_households;
+pub mod admin_links;
 pub mod admin_qbo;
 pub mod annual_fee;
 pub mod auth;

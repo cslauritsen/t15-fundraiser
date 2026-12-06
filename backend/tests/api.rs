@@ -3545,3 +3545,281 @@ async fn qbo_product_upload_shows_summary_search_and_rate_differences() {
     assert!(html.contains("<td> Padded </td>") && html.contains("name has surrounding spaces"), "{html}");
     assert!(html.contains("Camps:Spring") && html.contains("name contains a colon"), "{html}");
 }
+
+// ---- Household -> customer links ---------------------------------------------------------------
+
+/// POST the link form as a signed-in admin; returns status, Location and body.
+async fn link_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String, String) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/households/link")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(form.to_string())).unwrap()).await.unwrap();
+    let status = resp.status();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, loc, text)
+}
+
+async fn upload_customers(h: &Harness, rows: &[(&str, &str)]) -> String {
+    let (s, loc, _) = qbo_upload(h, "/admin/qbo-customers", Some(&qbo_customers_xlsx(rows)), None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    loc
+}
+
+async fn customer_id(h: &Harness, name: &str) -> i64 {
+    let n = name.to_string();
+    h.db.call(move |c| Ok(db::get_qbo_customer(c, &n)?.unwrap().id)).await.unwrap()
+}
+
+async fn link_of(h: &Harness, hid: i64) -> Option<db::HouseholdCustomer> {
+    h.db.call(move |c| db::get_household_customer(c, hid)).await.unwrap()
+}
+
+async fn exportable(h: &Harness, hid: i64) -> Result<(String, db::CustomerKind), db::NotExportable> {
+    h.db.call(move |c| db::exportable_customer(c, hid)).await.unwrap()
+}
+
+/// Synced households 10 (Alex, Pat; Pat's email is pat@example.com) and 20 (Alex).
+async fn linking_harness(customers: &[(&str, &str)]) -> Harness {
+    let h = tt_harness().await;
+    tt_post(&h, TT_FORM, None).await;
+    upload_customers(&h, customers).await;
+    h
+}
+
+#[tokio::test]
+async fn linking_ranks_candidates_and_exports_only_confirmed_links() {
+    let h = linking_harness(&[("Pat Smith (Alex)", "pat@example.com"), ("Jordan Jones (Robin)", ""), ("Zed Other", "")]).await;
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("<th>QuickBooks customer</th>"), "{html}");
+    assert!(html.contains("unlinked: not billed until linked"), "{html}");
+    assert!(html.contains("Pat Smith (Alex)") && html.contains("shares the email address pat@example.com"), "{html}");
+    assert!(html.contains("Confirm this customer"), "{html}");
+    assert!(!html.contains("Jordan Jones"), "unrelated customers are not suggested: {html}");
+    // Nothing is exportable until the treasurer confirms.
+    assert_eq!(exportable(&h, 10).await, Err(db::NotExportable::Unlinked));
+    assert_eq!(exportable(&h, 20).await, Err(db::NotExportable::Unlinked));
+
+    // Search over all customers: query param, no JS.
+    let (_, _, html) = admin_get(&h, "/admin/households?find=20&q=zed", true).await;
+    assert!(html.contains("Zed Other"), "{html}");
+    let (_, _, html) = admin_get(&h, "/admin/households?find=20&q=nomatch", true).await;
+    assert!(html.contains("No customer in the latest snapshot matches that."), "{html}");
+
+    let cid = customer_id(&h, "Pat Smith (Alex)").await;
+    let (s, loc, _) = link_post(&h, &format!("action=confirm&tt_household_id=10&customer_id={cid}"), None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=linked#h10"));
+    let l = link_of(&h, 10).await.unwrap();
+    assert_eq!(
+        (l.display_name.as_str(), l.email_at_link.as_str(), l.state, l.confirmed_by.as_str(), l.members_at_link.as_str()),
+        ("Pat Smith (Alex)", "pat@example.com", db::LinkState::Linked, ADMIN, "7,8")
+    );
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alex)".to_string(), db::CustomerKind::Existing)));
+    assert_eq!(exportable(&h, 20).await, Err(db::NotExportable::Unlinked));
+    let (_, _, html) = admin_get(&h, "/admin/households?notice=linked", true).await;
+    assert!(html.contains("<strong>linked</strong>") && html.contains("Linked the household to that customer."), "{html}");
+
+    // A customer that is not in the snapshot can't be linked, and a missing id is refused.
+    let (_, loc, _) = link_post(&h, "action=confirm&tt_household_id=20&customer_id=99999", None).await;
+    assert_eq!(loc, "/admin/households?notice=no-customer#h20");
+    assert!(link_of(&h, 20).await.is_none());
+
+    // The customer is renamed in QBO: it goes missing and a close name appears. The rename is
+    // proposed on the customers page but the link is never changed by itself.
+    upload_customers(&h, &[("Pat Smith (Alexander)", "pat@example.com"), ("Jordan Jones (Robin)", "")]).await;
+    assert_eq!(exportable(&h, 10).await, Err(db::NotExportable::Broken));
+    assert_eq!(link_of(&h, 10).await.unwrap().display_name, "Pat Smith (Alex)");
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("broken: customer not in the latest snapshot, not billed"), "{html}");
+    assert!(html.contains("Pat Smith (Alexander)"), "the renamed customer is offered: {html}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-customers", true).await;
+    assert!(html.contains("Possible rename") && html.contains("Pat Smith (Alexander)"), "{html}");
+
+    // Relinking is the treasurer's act; unlinking is always possible.
+    let cid2 = customer_id(&h, "Pat Smith (Alexander)").await;
+    link_post(&h, &format!("action=confirm&tt_household_id=10&customer_id={cid2}"), None).await;
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alexander)".to_string(), db::CustomerKind::Existing)));
+    let (_, loc, _) = link_post(&h, "action=unlink&tt_household_id=10", None).await;
+    assert_eq!(loc, "/admin/households?notice=unlinked#h10");
+    assert_eq!(exportable(&h, 10).await, Err(db::NotExportable::Unlinked));
+    let (_, loc, _) = link_post(&h, "action=unlink&tt_household_id=10", None).await;
+    assert_eq!(loc, "/admin/households?notice=no-link#h10");
+}
+
+#[tokio::test]
+async fn a_customer_shared_by_two_households_needs_explicit_confirmation() {
+    let h = linking_harness(&[("Pat Smith (Alex)", "pat@example.com")]).await;
+    let cid = customer_id(&h, "Pat Smith (Alex)").await;
+    link_post(&h, &format!("action=confirm&tt_household_id=10&customer_id={cid}"), None).await;
+
+    let (_, _, html) = admin_get(&h, "/admin/households?find=20&q=pat", true).await;
+    assert!(html.contains("Already the customer of") && html.contains("name=\"confirm_shared\""), "{html}");
+
+    let (s, loc, _) = link_post(&h, &format!("action=confirm&tt_household_id=20&customer_id={cid}"), None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=shared-unconfirmed#h20"));
+    assert!(link_of(&h, 20).await.is_none());
+
+    let (_, loc, _) = link_post(&h, &format!("action=confirm&tt_household_id=20&customer_id={cid}&confirm_shared=1"), None).await;
+    assert_eq!(loc, "/admin/households?notice=linked#h20");
+    assert_eq!(link_of(&h, 20).await.unwrap().display_name, "Pat Smith (Alex)");
+    // Both households show the shared customer.
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert_eq!(html.matches("Shared customer: also used by").count(), 2, "{html}");
+    assert!(html.contains("<a href=\"#h20\">Smith Other</a>") && html.contains("<a href=\"#h10\">Smith Home</a>"), "{html}");
+}
+
+#[tokio::test]
+async fn a_new_customer_becomes_linked_when_its_exact_name_is_uploaded() {
+    let h = linking_harness(&[("Zed Other", "")]).await;
+    // Suggested name: first adult by name and the scouts' first names.
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("value=\"Pat Smith (Alex)\""), "{html}");
+
+    let (s, loc, _) = link_post(&h, "action=new&tt_household_id=10&new_name=Pat+Smith+%28Alex%29", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=new#h10"));
+    let l = link_of(&h, 10).await.unwrap();
+    assert_eq!((l.state, l.display_name.as_str(), l.email_at_link.as_str()), (db::LinkState::New, "Pat Smith (Alex)", ""));
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alex)".to_string(), db::CustomerKind::New)));
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("new: to be created in QuickBooks"), "{html}");
+
+    // A near miss does not promote it.
+    let loc = upload_customers(&h, &[("Zed Other", ""), ("Pat Smith (Alexander)", "")]).await;
+    assert_eq!(loc, "/admin/qbo-customers?notice=uploaded:1:0:0");
+    assert_eq!(link_of(&h, 10).await.unwrap().state, db::LinkState::New);
+
+    // The exact name does, keeping who confirmed it and picking up the email cell.
+    let loc = upload_customers(&h, &[("Zed Other", ""), ("Pat Smith (Alex)", "pat@example.com")]).await;
+    assert_eq!(loc, "/admin/qbo-customers?notice=uploaded:1:1:0:1");
+    let l = link_of(&h, 10).await.unwrap();
+    assert_eq!((l.state, l.confirmed_by.as_str(), l.email_at_link.as_str()), (db::LinkState::Linked, ADMIN, "pat@example.com"));
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alex)".to_string(), db::CustomerKind::Existing)));
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("1 household(s) waiting for a new customer are now linked to it."), "{html}");
+}
+
+#[tokio::test]
+async fn new_customer_names_are_validated_and_collisions_refused() {
+    let h = linking_harness(&[("Jo Lee", ""), ("Pat Smith (Alex)", "")]).await;
+    for (body, why) in [
+        ("new_name=+jo+++LEE+".to_string(), "equals an existing name after trimming and case"),
+        ("new_name=".to_string(), "empty"),
+        ("new_name=A%3AB".to_string(), "colon"),
+        ("new_name=Tab%09Name".to_string(), "tab"),
+        ("new_name=Line%0ABreak".to_string(), "line break"),
+        (format!("new_name={}", "x".repeat(101)), "too long"),
+    ] {
+        let (s, _, text) = link_post(&h, &format!("action=new&tt_household_id=10&{body}"), None).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {text}");
+        assert!(text.contains("Cannot use that name"), "{why}: {text}");
+        assert!(link_of(&h, 10).await.is_none(), "{why}");
+    }
+    // Similar but not equal: a warning that needs a second, explicit submit.
+    let (s, _, text) = link_post(&h, "action=new&tt_household_id=10&new_name=Lee%2C+Jo", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(text.contains("Similar customer exists") && text.contains("Jo Lee") && text.contains("confirm_similar"), "{text}");
+    assert!(link_of(&h, 10).await.is_none());
+    let (s, loc, _) = link_post(&h, "action=new&tt_household_id=10&new_name=Lee%2C+Jo&confirm_similar=1", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=new#h10"));
+    assert_eq!(link_of(&h, 10).await.unwrap().display_name, "Lee, Jo");
+    // Two households can't both wait to create the same customer.
+    let (s, _, text) = link_post(&h, "action=new&tt_household_id=20&new_name=lee%2C++jo&confirm_similar=1", None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(link_of(&h, 20).await.is_none());
+    // Spaces are collapsed in what is stored.
+    link_post(&h, "action=new&tt_household_id=20&new_name=+Kim++Park+%28Sam%29+", None).await;
+    assert_eq!(link_of(&h, 20).await.unwrap().display_name, "Kim Park (Sam)");
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn link_posts_check_origin_and_session_and_are_audited() {
+    let h = linking_harness(&[("Pat Smith (Alex)", "pat@example.com")]).await;
+    let cid = customer_id(&h, "Pat Smith (Alex)").await;
+    let form = format!("action=confirm&tt_household_id=10&customer_id={cid}");
+    let (s, _, _) = link_post(&h, &form, Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(link_of(&h, 10).await.is_none());
+    let (s, _, _) = link_post(&h, "action=new&tt_household_id=10&new_name=Kim+Park", Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = link_post(&h, "action=unlink&tt_household_id=10", Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Signed out: bounced to sign-in, nothing changes.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/households/link")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form.clone()))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.headers().get("location").unwrap(), "/admin");
+    assert!(link_of(&h, 10).await.is_none());
+
+    // Each change leaves a log line naming the admin, and never the customer's name.
+    let buf = LogBuf::default();
+    let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    link_post(&h, &form, None).await;
+    link_post(&h, "action=ack&tt_household_id=10", None).await;
+    link_post(&h, "action=unlink&tt_household_id=10", None).await;
+    link_post(&h, "action=new&tt_household_id=10&new_name=Kim+Park", None).await;
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    for line in ["household linked to QBO customer", "household membership change acknowledged", "household unlinked from QBO customer", "household set to create a new QBO customer"] {
+        assert!(log.lines().any(|l| l.contains(line) && l.contains(ADMIN)), "{line} in {log}");
+    }
+    assert!(!log.contains("Pat Smith") && !log.contains("Kim Park"), "{log}");
+}
+
+#[tokio::test]
+async fn membership_changes_after_confirmation_are_flagged_until_acknowledged() {
+    let details = default_tt_details();
+    let h = tt_harness_with(details.clone()).await;
+    tt_post(&h, TT_FORM, None).await;
+    upload_customers(&h, &[("Pat Smith (Alex)", "pat@example.com")]).await;
+    let cid = customer_id(&h, "Pat Smith (Alex)").await;
+    link_post(&h, &format!("action=confirm&tt_household_id=10&customer_id={cid}"), None).await;
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(!html.contains("Membership changed since confirmed"), "{html}");
+
+    // Pat leaves household 10 in TroopTrack.
+    details.lock().unwrap().insert(8, user_detail(json!([])));
+    tt_post(&h, TT_FORM, None).await;
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("Membership changed since confirmed"), "{html}");
+    // The link is kept, and still exportable: the flag asks for a second look, it doesn't block.
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alex)".to_string(), db::CustomerKind::Existing)));
+    assert_eq!(link_of(&h, 10).await.unwrap().members_at_link, "7,8");
+
+    let confirmed_at = link_of(&h, 10).await.unwrap().confirmed_at;
+    let (_, loc, _) = link_post(&h, "action=ack&tt_household_id=10", None).await;
+    assert_eq!(loc, "/admin/households?notice=acked#h10");
+    let l = link_of(&h, 10).await.unwrap();
+    assert_eq!((l.members_at_link.as_str(), l.confirmed_at), ("7", confirmed_at));
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(!html.contains("Membership changed since confirmed"), "{html}");
+}

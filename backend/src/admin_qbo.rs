@@ -175,7 +175,11 @@ fn notice_for(code: &str, what: &str) -> Option<(bool, String)> {
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some("uploaded"), Some(a), Some(g), Some(r)) => {
             let n = |s: &str| s.parse::<usize>().unwrap_or(0);
-            Some((false, format!("Uploaded: {} added, {} gone, {} returned ({what}).", n(a), n(g), n(r))))
+            let linked = match parts.next().map(n) {
+                Some(p) if p > 0 => format!(" {p} household(s) waiting for a new customer are now linked to it."),
+                _ => String::new(),
+            };
+            Some((false, format!("Uploaded: {} added, {} gone, {} returned ({what}).{linked}", n(a), n(g), n(r))))
         }
         _ => None,
     }
@@ -381,13 +385,26 @@ async fn customers_upload(
     };
     let rec = UploadRecord { uploaded_by: email.clone(), uploaded_at: db::ts((st.now)()), report_stamp: stamp, sha256: sha.clone() };
     let n = rows.len();
-    match st.db.call(move |c| db::upsert_qbo_customers(c, &rows, &rec)).await {
-        Ok(diff) => {
+    // The one automatic link change: `new` households whose exact name now exists become `linked`.
+    let saved = st
+        .db
+        .call(move |c| {
+            let diff = db::upsert_qbo_customers(c, &rows, &rec)?;
+            let promoted = db::promote_new_households(c)?;
+            Ok((diff, promoted))
+        })
+        .await;
+    match saved {
+        Ok((diff, promoted)) => {
             tracing::info!(
                 email, sha256 = sha, rows = n, added = diff.added.len(), gone = diff.gone.len(), returned = diff.returned.len(),
-                "QBO customer snapshot uploaded"
+                promoted = promoted.len(), "QBO customer snapshot uploaded"
             );
-            Redirect::to(&format!("/admin/qbo-customers?notice=uploaded:{}:{}:{}", diff.added.len(), diff.gone.len(), diff.returned.len())).into_response()
+            for hid in &promoted {
+                tracing::info!(email, tt_household_id = hid, "new-customer household became linked after upload");
+            }
+            let promoted = if promoted.is_empty() { String::new() } else { format!(":{}", promoted.len()) };
+            Redirect::to(&format!("/admin/qbo-customers?notice=uploaded:{}:{}:{}{promoted}", diff.added.len(), diff.gone.len(), diff.returned.len())).into_response()
         }
         Err(e) => {
             tracing::error!(email, "QBO customer snapshot save failed: {e:#}");

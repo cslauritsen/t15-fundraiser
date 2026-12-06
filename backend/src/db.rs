@@ -1606,6 +1606,107 @@ pub fn households_with_customer(conn: &Connection, display_name: &str) -> rusqli
         .collect()
 }
 
+/// A household's billing-customer status (plan section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkStatus {
+    Unlinked,
+    /// Confirmed customer, present in the latest snapshot.
+    Linked,
+    /// The treasurer chose to have QBO create a customer; not seen in a snapshot yet.
+    New,
+    /// Linked, but the customer is missing from the latest snapshot or no longer exists.
+    Broken,
+}
+
+impl LinkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkStatus::Unlinked => "unlinked",
+            LinkStatus::Linked => "linked",
+            LinkStatus::New => "new",
+            LinkStatus::Broken => "broken",
+        }
+    }
+}
+
+/// Status from the stored link and the snapshot row with the link's display name (if any).
+pub fn link_status(link: Option<&HouseholdCustomer>, customer: Option<&QboCustomer>) -> LinkStatus {
+    match link {
+        None => LinkStatus::Unlinked,
+        Some(l) if l.state == LinkState::New => LinkStatus::New,
+        Some(_) => match customer {
+            Some(c) if c.missing_since.is_none() => LinkStatus::Linked,
+            _ => LinkStatus::Broken,
+        },
+    }
+}
+
+/// Whether the invoice import should find the customer already in QBO or create it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomerKind {
+    /// Goes in the "existing customers" file.
+    Existing,
+    /// Goes in the separate "add new customers" file.
+    New,
+}
+
+/// Why a household can't be exported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotExportable {
+    /// No customer decision yet (or the household is unknown).
+    Unlinked,
+    /// Linked customer is missing from the latest snapshot (or there is no snapshot).
+    Broken,
+}
+
+/// The one question the export asks: under which customer name, and of which kind, is this
+/// household billed? A `New` household whose exact name is already present in the latest
+/// snapshot (the upload hook should have promoted it) is reported as `Existing`, so a duplicate
+/// customer can't be created. A "membership changed" flag does not block export.
+pub fn exportable_customer(
+    conn: &Connection,
+    tt_household_id: i64,
+) -> rusqlite::Result<Result<(String, CustomerKind), NotExportable>> {
+    let Some(link) = get_household_customer(conn, tt_household_id)? else {
+        return Ok(Err(NotExportable::Unlinked));
+    };
+    let customer = get_qbo_customer(conn, &link.display_name)?;
+    let present = customer.as_ref().is_some_and(|c| c.missing_since.is_none());
+    Ok(match (link_status(Some(&link), customer.as_ref()), present) {
+        (LinkStatus::Linked, _) | (LinkStatus::New, true) => Ok((link.display_name, CustomerKind::Existing)),
+        (LinkStatus::New, false) => Ok((link.display_name, CustomerKind::New)),
+        _ => Err(NotExportable::Broken),
+    })
+}
+
+/// The one automatic link transition: households in state `new` whose exact display name now
+/// appears in the latest snapshot become `linked` (confirmed_by/at and members_at_link are kept;
+/// `email_at_link` takes the customer's email cell). Returns the household ids promoted.
+pub fn promote_new_households(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    let ids: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT h.tt_household_id, c.emails FROM household_customers h
+             JOIN qbo_customers c ON c.display_name = h.display_name AND c.missing_since IS NULL
+             WHERE h.state = 'new' ORDER BY h.tt_household_id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, emails) in &ids {
+        conn.execute(
+            "UPDATE household_customers SET state = 'linked', email_at_link = ?2 WHERE tt_household_id = ?1",
+            params![id, emails],
+        )?;
+    }
+    Ok(ids.into_iter().map(|(id, _)| id).collect())
+}
+
+/// TroopTrack email per user id, for users that have a non-empty one.
+pub fn tt_user_emails(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i64, String>> {
+    conn.prepare("SELECT tt_user_id, email FROM tt_users WHERE email IS NOT NULL AND TRIM(email) <> ''")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
 /// The product the treasurer picked for a campout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CampoutProduct {
