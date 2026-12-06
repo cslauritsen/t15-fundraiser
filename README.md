@@ -257,6 +257,57 @@ Each scout-campout keeps its invoice number, who recorded it, when, and the amou
 A wrong number can be cleared. The report shows scouts with campouts still to invoice by default
 (`show=all` for everyone); `/admin/invoices.csv?year=…` downloads one row per scout per campout.
 
+## QuickBooks invoice import
+
+Instead of keying each campout invoice into QuickBooks Online (QBO) by hand, `/admin/qbo-export`
+builds CSV files for QBO's *Settings > Import data > Invoices*. The design and rules are in
+`prompts/qbo_invoice_import.prompt.md`. QBO's importer matches customers by display name only and
+silently creates a duplicate when a name differs, so the app never guesses: a household is
+exported only after the treasurer has confirmed which QBO customer it bills.
+
+**One-time setup**
+- In `catalog.yaml`, uncomment and fill `qbo_invoices:` (terms, invoice number prefix and first
+  number). `annual_fee.campout_rate_cents` is the amount per campout.
+- In QBO, turn on *Account and settings > Sales > Custom transaction numbers*, or QBO replaces
+  the app's invoice numbers. The import does not work if sales tax is set up in the QBO company.
+- Run the manual check once (below) before the first real batch.
+
+**Each billing round**
+1. **Sync TroopTrack** (`/admin/trooptrack`). Besides campouts it now reads each member's
+   household, so the sync takes a few minutes. Scouts in several households need a billing
+   household picked on `/admin/households`; scouts in none must be fixed in TroopTrack.
+2. **Upload the QBO customer list** (`/admin/qbo-customers`): in QBO, *Reports > Customer Contact
+   List > Export to Excel*. Customers are keyed by exact display name; the export has no customer
+   ID. The page lists customers added or gone since the last upload and proposes renames for
+   linked customers that disappeared. Nothing is relinked automatically.
+3. **Link households** (`/admin/households`): confirm the suggested QBO customer for each
+   household, pick another, or choose *create new customer in QBO* (the name is prefilled as
+   `Parent Name (Scout, Scout)` and checked against existing names).
+4. **Upload the QBO product list** (`/admin/qbo-products`), then on `/admin/qbo-export` pick the
+   QBO product for each campout. Create the product in QBO first for a new campout.
+5. **Preview, generate, download** on `/admin/qbo-export`. Lines that can't be billed yet (no
+   household, unlinked customer, no product, fee needing review) are listed with the reason and
+   wait for a later export. Generating assigns invoice numbers and marks the campouts invoiced;
+   downloading again returns the same files.
+6. **Import each file in QBO**, choosing date format MM/DD/YYYY and ticking *add new customers*
+   only for the new-customer file. Compare the invoice count and total with the page.
+7. **Upload a fresh customer list** so new customers become confirmed links.
+
+If a whole import fails, void the batch on the export page (the campouts become due again;
+numbers are never reused). If single invoices fail, clear them on `/admin/invoices`. When
+customers are added or renamed in QBO outside this flow, upload a fresh export and work the
+reconciliation list.
+
+**Manual check, once before first use.** Import a one-invoice file for a test customer using two
+campouts, and confirm: the columns pre-map; MM/DD/YYYY dates land correctly; the repeated
+customer cells are accepted; the invoice number is kept; each line's item resolves to its
+campout's product instead of "sales" (and how QBO treats a product inside a category); and a
+one-invoice new-customer file creates exactly the chosen name. Also import one invoice whose
+customer differs from an existing one only by case, and record whether QBO matched it.
+
+The customer export holds names, emails and addresses: `Customers*.xlsx` and `Customers*.csv` are
+git-ignored, and uploads are stored only in the database.
+
 ## Scout matching
 
 Parents type scout names on the annual fee form ("Bobby Smith"); TroopTrack has the real roster

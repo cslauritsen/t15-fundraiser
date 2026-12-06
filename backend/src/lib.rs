@@ -1,4 +1,8 @@
 pub mod admin;
+pub mod admin_export;
+pub mod admin_households;
+pub mod admin_links;
+pub mod admin_qbo;
 pub mod annual_fee;
 pub mod auth;
 pub mod catalog;
@@ -6,6 +10,8 @@ pub mod config;
 pub mod db;
 pub mod export;
 pub mod name_match;
+pub mod qbo_csv;
+pub mod qbo_report;
 pub mod ratelimit;
 pub mod stripe;
 pub mod trooptrack;
@@ -122,7 +128,8 @@ pub fn router(state: AppState, dirs: Option<StaticDirs>) -> Router {
         .merge(
             admin::routes()
                 .merge(auth::routes())
-                .layer(middleware::from_fn(auth::reissue_session_cookie)),
+                .layer(middleware::from_fn(auth::reissue_session_cookie))
+                .layer(middleware::from_fn_with_state(state.clone(), admin::nav_scope)),
         )
         .route("/api/{*rest}", any(|| async { ApiError::not_found() }));
 

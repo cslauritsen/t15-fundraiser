@@ -7,4 +7,7 @@
 *.db
 *.db-*
 docker-compose.run.yml
-.claude
+# QuickBooks customer exports hold names, emails and addresses
+Customers*.xlsx
+Customers*.csv
+.claude/worktrees/

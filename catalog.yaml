@@ -173,4 +173,3 @@ qbo_invoices:
   first_number: 1001             # optional, default 1; used only when no number has been issued yet
   note_to_customer: ""           # optional
   snapshot_warn_days: 7          # optional, default 7; warn when the QBO customer snapshot is older
-

@@ -1356,6 +1356,71 @@ async fn admin_order_report_shows_summary_review_table_and_orders_by_date_paid()
 }
 
 #[tokio::test]
+async fn admin_landing_page_summarises_the_greenery_sale_and_the_annual_fees() {
+    let h = harness();
+    pay_order_at(&h, wreaths(2), "2026-10-01T08:00:00Z", "2026-10-03T12:00:00Z", 7000).await;
+    pay_order_at(&h, json!([{"item_id": "box", "qty": 1}]), "2026-10-02T08:00:00Z", "2026-10-02T12:00:00Z", 5500).await;
+    pay_order_at(&h, wreaths(1), "2026-10-02T09:00:00Z", "2026-10-04T12:00:00Z", 1).await; // needs review
+    pay_fee(&h, &[("Bobby", "Smith")], None).await;
+
+    let (s, headers, html) = admin_get(&h, "/admin", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("<h1>Overview</h1>") && html.contains("Greenery sale"), "{html}");
+    assert!(html.contains("<th>Orders paid</th><td class=\"n\">2</td>"), "{html}");
+    assert!(html.contains("<td class=\"n\">$125.00</td>"), "{html}");
+    assert!(html.contains("<th>Needs review</th><td class=\"n\"><span class=\"alert\">1</span></td>"), "{html}");
+    // Item by item, paid orders only: two wreaths ($70.00) and one box ($55.00).
+    assert!(html.contains("<td>Wreath</td><td class=\"n\">2</td><td class=\"n\">$70.00</td>"), "{html}");
+    assert!(html.contains("<td>Boxed Wreath</td><td class=\"n\">1</td><td class=\"n\">$55.00</td>"), "{html}");
+    assert!(html.contains("Orders close") && html.contains("currently <strong>"), "{html}");
+    // The annual fee summary sits below the greenery one.
+    assert!(html.find("Greenery sale").unwrap() < html.find("Annual camping fees").unwrap(), "{html}");
+    assert!(html.contains("href=\"/admin/orders\">View orders report"), "{html}");
+}
+
+#[tokio::test]
+async fn signed_in_pages_have_the_navigation_and_sign_in_does_not() {
+    let h = harness();
+    for path in ["/admin", "/admin/orders", "/admin/annual-fees", "/admin/account", "/admin/users", "/admin/qbo-export"] {
+        let (s, _, html) = admin_get(&h, path, true).await;
+        assert_eq!(s, StatusCode::OK, "{path}");
+        assert!(html.contains("<nav class=\"side\""), "{path}: {html}");
+        for want in ["Reports", "Invoicing", "Security", "href=\"/admin/orders\"", "href=\"/admin/account\"", "action=\"/admin/logout\""] {
+            assert!(html.contains(want), "{path} lacks {want}: {html}");
+        }
+    }
+    // Signed out there is nothing to navigate to.
+    let (_, _, html) = admin_get(&h, "/admin", false).await;
+    assert!(!html.contains("<nav") && !html.contains("/admin/logout"), "{html}");
+    // The script that marks the current page is a file, not inline.
+    let (s, headers, js) = admin_get(&h, "/admin/nav.js", false).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(headers.get("content-type").unwrap().to_str().unwrap().starts_with("text/javascript"));
+    assert!(js.contains("aria-current"), "{js}");
+}
+
+#[tokio::test]
+async fn navigation_leaves_out_features_that_are_not_configured() {
+    // The default test harness has the annual fee but no TroopTrack.
+    let h = harness();
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(html.contains("href=\"/admin/annual-fees\"") && html.contains("href=\"/admin/invoices\""), "{html}");
+    assert!(!html.contains("<h2>TroopTrack</h2>") && !html.contains("href=\"/admin/members\""), "{html}");
+    assert!(!html.contains("href=\"/admin/households\""), "{html}");
+
+    let h = harness_with(CATALOG.split("annual_fee:").next().unwrap());
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(!html.contains("href=\"/admin/annual-fees\"") && !html.contains("href=\"/admin/invoices\""), "{html}");
+    assert!(html.contains("href=\"/admin/orders\""), "{html}");
+
+    let h = tt_harness().await;
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(html.contains("<h2>TroopTrack</h2>") && html.contains("href=\"/admin/members\""), "{html}");
+    assert!(html.contains("href=\"/admin/households\""), "{html}");
+}
+
+#[tokio::test]
 async fn admin_order_report_with_no_orders_says_so() {
     let h = harness();
     let (s, _, html) = admin_get(&h, "/admin/orders", true).await;
@@ -1378,7 +1443,25 @@ async fn admin_orders_csv_is_sorted_by_date_paid_ascending() {
 
 /// A fake TroopTrack API on a random local port: user "treasurer" / "pw" signs in and gets
 /// token "tok"; every other endpoint requires that token. Returns the base URL.
-async fn fake_trooptrack() -> String {
+///
+/// `GET /v1/users/{id}` answers from `details` (an id that is absent fails with a 500, so a test
+/// can make one user's detail request fail by removing it).
+type TtDetails = Arc<Mutex<std::collections::HashMap<i64, Value>>>;
+
+fn user_detail(households: Value) -> Value {
+    // Carries the fields the app must ignore, to show they don't get in the way.
+    json!({"user": {"money_accounts": [{"balance": "12.00"}], "ranks": [{"name": "Scout"}], "households": households}})
+}
+
+fn default_tt_details() -> TtDetails {
+    let home = json!({"household_id": 10, "name": "Smith Home", "line1": "1 Main St", "line2": "", "city": "Anytown", "state": "OH", "zip_code": "44100"});
+    let other = json!({"household_id": "20", "name": "Smith Other", "line1": "", "line2": "", "city": "", "state": "", "zip_code": ""});
+    Arc::new(Mutex::new(
+        [(7, user_detail(json!([home, other]))), (8, user_detail(json!([home]))), (9, user_detail(json!([])))].into(),
+    ))
+}
+
+async fn fake_trooptrack(details: TtDetails) -> String {
     use axum::{Json, http::HeaderMap, routing::{get, post}};
     fn authed(h: &HeaderMap) -> bool {
         h.get("x-partner-token").is_some_and(|v| v == "partner") && h.get("x-user-token").is_some_and(|v| v == "tok")
@@ -1404,9 +1487,24 @@ async fn fake_trooptrack() -> String {
                 }
                 (StatusCode::OK, Json(json!({"users": [
                     {"user_id": 7, "first_name": "Alex", "last_name": "Smith", "scout": true},
-                    {"user_id": 8, "first_name": "Pat", "last_name": "Smith", "scout": false},
-                    {"user_id": 9, "first_name": "Sam", "last_name": "Doe"}
+                    {"user_id": 8, "first_name": "Pat", "last_name": "Smith", "scout": false, "email": " pat@example.com "},
+                    {"user_id": 9, "first_name": "Sam", "last_name": "Doe", "email": ""}
                 ]})))
+            }),
+        )
+        .route(
+            "/v1/users/{id}",
+            get(move |h: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>| {
+                let details = details.clone();
+                async move {
+                    if !authed(&h) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                    }
+                    match details.lock().unwrap().get(&id) {
+                        Some(v) => (StatusCode::OK, Json(v.clone())),
+                        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "boom"}))),
+                    }
+                }
             }),
         )
         .route(
@@ -1445,7 +1543,11 @@ async fn fake_trooptrack() -> String {
 }
 
 async fn tt_harness() -> Harness {
-    let base_url = fake_trooptrack().await;
+    tt_harness_with(default_tt_details()).await
+}
+
+async fn tt_harness_with(details: TtDetails) -> Harness {
+    let base_url = fake_trooptrack(details).await;
     harness_full(CATALOG, Some(trooptrack::TtConfig { base_url, partner_token: "partner".into() }))
 }
 
@@ -1488,7 +1590,7 @@ async fn trooptrack_page_without_partner_token_says_sync_is_off() {
     let (s, _, html) = admin_get(&h, "/admin/trooptrack", true).await;
     assert_eq!(s, StatusCode::OK);
     assert!(html.contains("TroopTrack sync is off"), "{html}");
-    assert!(!html.contains("<form"), "{html}");
+    assert!(!html.contains("action=\"/admin/trooptrack\""), "no sync form: {html}");
     let (_, _, admin) = admin_get(&h, "/admin", true).await;
     assert!(!admin.contains("/admin/trooptrack"), "{admin}");
 }
@@ -1561,6 +1663,212 @@ async fn trooptrack_sync_refuses_a_foreign_origin() {
     let (s, _) = tt_post(&h, TT_FORM, Some("https://evil.example")).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_none());
+}
+
+// ---- Households -----------------------------------------------------------------------------
+
+/// POST the households form as a signed-in admin; returns status and Location.
+async fn hh_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/households")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(form.to_string())).unwrap()).await.unwrap();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    (resp.status(), loc)
+}
+
+async fn household_ids(h: &Harness, user: i64) -> Vec<i64> {
+    h.db.call(move |c| db::household_ids_of_user(c, user)).await.unwrap()
+}
+
+async fn billing_choice(h: &Harness, user: i64) -> Option<i64> {
+    h.db.call(move |c| db::get_billing_household(c, user)).await.unwrap().map(|b| b.tt_household_id)
+}
+
+#[tokio::test]
+async fn households_sync_stores_households_emails_and_reports_them() {
+    let h = tt_harness().await;
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert!(html.contains("<p>2 households (<a href=\"/admin/households\">view</a>).</p>"), "{html}");
+    assert!(!html.contains("details couldn't be fetched"), "{html}");
+    assert!(html.contains("takes longer"), "{html}");
+
+    assert_eq!(household_ids(&h, 7).await, [10, 20]);
+    assert_eq!(household_ids(&h, 8).await, [10]);
+    assert!(household_ids(&h, 9).await.is_empty());
+    let hs = h.db.call(|c| db::list_households(c)).await.unwrap();
+    assert_eq!(hs.len(), 2);
+    assert_eq!(
+        (hs[0].household.name.as_str(), hs[0].household.line1.as_str(), hs[0].household.zip_code.as_str()),
+        ("Smith Home", "1 Main St", "44100")
+    );
+    assert_eq!(hs[0].member_ids, [7, 8]);
+    assert_eq!(hs[1].household.tt_household_id, 20);
+    let emails: Vec<(i64, Option<String>)> = h
+        .db
+        .call(|c| {
+            c.prepare("SELECT tt_user_id, email FROM tt_users ORDER BY tt_user_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .await
+        .unwrap();
+    assert_eq!(emails, [(7, None), (8, Some("pat@example.com".into())), (9, None)]);
+}
+
+#[tokio::test]
+async fn households_failed_detail_fetch_keeps_old_memberships() {
+    let details = default_tt_details();
+    let h = tt_harness_with(details.clone()).await;
+    tt_post(&h, TT_FORM, None).await;
+
+    {
+        let mut d = details.lock().unwrap();
+        d.remove(&7); // Alex's request now fails.
+        let moved = json!({"household_id": 30, "name": "Smith Move"});
+        d.insert(8, user_detail(json!([moved])));
+    }
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert!(html.contains("1 members' household details couldn't be fetched"), "{html}");
+    assert_eq!(household_ids(&h, 7).await, [10, 20], "failed fetch keeps Alex's households");
+    assert_eq!(household_ids(&h, 8).await, [30], "successful fetch replaces Pat's");
+    // Household 10 still has Alex, so the partial sync doesn't empty it.
+    let hs = h.db.call(|c| db::list_households(c)).await.unwrap();
+    assert_eq!(hs.iter().find(|x| x.household.tt_household_id == 10).unwrap().member_ids, [7]);
+    assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn households_billing_choice_survives_resync_and_is_cleared_when_the_scout_leaves() {
+    let details = default_tt_details();
+    let h = tt_harness_with(details.clone()).await;
+    tt_post(&h, TT_FORM, None).await;
+    let (s, loc) = hh_post(&h, "action=set&tt_user_id=7&tt_household_id=20", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=set#s7"));
+    assert_eq!(billing_choice(&h, 7).await, Some(20));
+
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert_eq!(billing_choice(&h, 7).await, Some(20), "kept while Alex stays in household 20");
+    assert!(!html.contains("so that choice was removed"), "{html}");
+
+    // Alex leaves household 20 in TroopTrack.
+    let home = json!({"household_id": 10, "name": "Smith Home"});
+    details.lock().unwrap().insert(7, user_detail(json!([home])));
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert_eq!(billing_choice(&h, 7).await, None);
+    assert_eq!(household_ids(&h, 7).await, [10]);
+    assert!(html.contains("1 scouts left the household chosen to bill them, so that choice was removed"), "{html}");
+}
+
+#[tokio::test]
+async fn households_page_requires_sign_in() {
+    let h = harness();
+    let (s, headers, _) = admin_get(&h, "/admin/households", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/households")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("action=clear&tt_user_id=7"))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.headers().get("location").unwrap(), "/admin");
+}
+
+#[tokio::test]
+async fn households_page_before_any_sync_says_to_sync() {
+    let h = harness();
+    let (s, headers, html) = admin_get(&h, "/admin/households", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("No households yet"), "{html}");
+}
+
+#[tokio::test]
+async fn households_page_flags_scouts_needing_a_choice_and_scouts_in_no_household() {
+    let h = tt_harness().await;
+    tt_post(&h, TT_FORM, None).await;
+    // A second scout with no household.
+    h.db.call(|c| {
+        c.execute(
+            "INSERT INTO tt_users (tt_user_id, first_name, last_name, member_kind, synced_at) VALUES (11, 'Lone', 'Scout', 'youth', 'x')",
+            [],
+        )
+    })
+    .await
+    .unwrap();
+
+    let (s, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("Scouts in several households (1 need a billing choice)"), "{html}");
+    assert!(html.contains("Alex Smith <span class=\"alert\">(not billed until chosen)"), "{html}");
+    assert!(html.contains("name=\"tt_household_id\" value=\"10\""), "{html}");
+    assert!(html.contains("name=\"tt_household_id\" value=\"20\""), "{html}");
+    assert!(html.contains("Scouts in no household (1)"), "{html}");
+    assert!(html.contains("<li>Lone Scout</li>"), "{html}");
+    assert!(html.contains("Smith Home"), "{html}");
+    assert!(html.contains("Pat Smith <small>adult</small>"), "{html}");
+    assert!(html.contains("(no billing household chosen)"), "{html}");
+
+    hh_post(&h, "action=set&tt_user_id=7&tt_household_id=10", None).await;
+    let (_, _, html) = admin_get(&h, "/admin/households?notice=set", true).await;
+    assert!(html.contains("Saved the billing household."), "{html}");
+    assert!(!html.contains("need a billing choice"), "{html}");
+    assert!(html.contains("<strong>(billed here)</strong>"), "{html}");
+    assert!(html.contains("(billed elsewhere)"), "{html}");
+    assert!(html.contains("value=\"10\" checked"), "{html}");
+    assert!(html.contains("value=\"clear\""), "{html}");
+
+    let (_, _, html) = admin_get(&h, "/admin/households?notice=%3Cscript%3E", true).await;
+    assert!(!html.contains("<script>"), "{html}");
+    let (_, _, admin) = admin_get(&h, "/admin", true).await;
+    assert!(admin.contains("href=\"/admin/households\""), "{admin}");
+}
+
+#[tokio::test]
+async fn households_action_chooses_clears_and_validates() {
+    let h = tt_harness().await;
+    tt_post(&h, TT_FORM, None).await;
+
+    let (s, _) = hh_post(&h, "action=set&tt_user_id=7&tt_household_id=10", Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(billing_choice(&h, 7).await, None);
+
+    let (s, loc) = hh_post(&h, "action=set&tt_user_id=7&tt_household_id=10", Some("https://fundraiser.test")).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=set#s7"));
+    assert_eq!(billing_choice(&h, 7).await, Some(10));
+    let by: String = h
+        .db
+        .call(|c| c.query_row("SELECT chosen_by FROM scout_billing_household WHERE tt_user_id = 7", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(by, ADMIN);
+
+    // Changing it replaces the choice.
+    hh_post(&h, "action=set&tt_user_id=7&tt_household_id=20", None).await;
+    assert_eq!(billing_choice(&h, 7).await, Some(20));
+
+    // A household the scout isn't in, and a scout in only one household.
+    let (_, loc) = hh_post(&h, "action=set&tt_user_id=7&tt_household_id=99", None).await;
+    assert_eq!(loc, "/admin/households?notice=not-member#s7");
+    assert_eq!(billing_choice(&h, 7).await, Some(20));
+    let (_, loc) = hh_post(&h, "action=set&tt_user_id=8&tt_household_id=10", None).await;
+    assert_eq!(loc, "/admin/households?notice=not-needed#s8");
+    assert_eq!(billing_choice(&h, 8).await, None);
+
+    let (_, loc) = hh_post(&h, "action=clear&tt_user_id=7", None).await;
+    assert_eq!(loc, "/admin/households?notice=cleared#s7");
+    assert_eq!(billing_choice(&h, 7).await, None);
+    let (_, loc) = hh_post(&h, "action=clear&tt_user_id=7", None).await;
+    assert_eq!(loc, "/admin/households?notice=not-found#s7");
+
+    assert_eq!(hh_post(&h, "action=bogus&tt_user_id=7", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(hh_post(&h, "action=set&tt_user_id=7", None).await.0, StatusCode::BAD_REQUEST);
 }
 
 // ---- Scout matching -------------------------------------------------------------------------
@@ -3092,4 +3400,1117 @@ mod invites {
         assert_eq!(stored.len(), 10);
         assert!(stored.iter().all(|s| !new.contains(s)));
     }
+}
+
+// ---- QuickBooks customer and product snapshots -------------------------------------------------
+
+/// An invented customer export in the real layout: titles, blank row, header in B-G, timestamp footer.
+fn qbo_customers_xlsx(rows: &[(&str, &str)]) -> Vec<u8> {
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.write_string(0, 0, "Troop 99").unwrap();
+    ws.write_string(1, 0, "Customer Contact List").unwrap();
+    for (c, l) in ["Customer", "Phone Numbers", "Email", "Full Name", "Billing Address", "Shipping Address"].iter().enumerate() {
+        ws.write_string(3, c as u16 + 1, *l).unwrap();
+    }
+    for (i, (name, email)) in rows.iter().enumerate() {
+        ws.write_string(i as u32 + 4, 1, *name).unwrap();
+        if !email.is_empty() {
+            ws.write_string(i as u32 + 4, 3, *email).unwrap();
+        }
+    }
+    ws.write_string(rows.len() as u32 + 5, 0, " Saturday, December 05, 2026 08:46 PM GMT-05:00").unwrap();
+    wb.save_to_buffer().unwrap()
+}
+
+async fn qbo_upload(h: &Harness, path: &str, file: Option<&[u8]>, origin: Option<&str>) -> (StatusCode, String, String) {
+    let boundary = "XBOUNDARYX";
+    let mut body: Vec<u8> = Vec::new();
+    match file {
+        Some(f) => {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"export.xlsx\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(f);
+            body.extend_from_slice(b"\r\n");
+        }
+        None => body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n").as_bytes()),
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(body)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, loc, text)
+}
+
+#[tokio::test]
+async fn qbo_customer_upload_reconciles_and_proposes_renames_without_relinking() {
+    let h = harness();
+    let (s, headers, _) = admin_get(&h, "/admin/qbo-customers", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+    let (_, _, admin) = admin_get(&h, "/admin", true).await;
+    assert!(admin.contains("/admin/qbo-customers") && admin.contains("/admin/qbo-products"), "{admin}");
+    let (_, headers, html) = admin_get(&h, "/admin/qbo-customers", true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("No customer snapshot yet"), "{html}");
+
+    let names = [
+        ("Pat Smith (Alex)", "pat@example.org"),
+        ("Smith, Pat", "pat@example.org, sam@example.org"),
+        ("Pat/Sam Jones (Robin)", ""),
+        ("Pat O'Neil (Jo)", ""),
+        ("Zoë  Müller 2", ""),
+    ];
+    let (s, loc, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&qbo_customers_xlsx(&names)), None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/qbo-customers?notice=uploaded:5:0:0"));
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Uploaded: 5 added, 0 gone, 0 returned"), "{html}");
+    assert!(html.contains("report stamped Saturday, December 05, 2026"), "{html}");
+    // Names survive upload, storage and listing byte for byte.
+    let stored: Vec<String> = h.db.call(|c| Ok(db::list_qbo_customers(c)?.into_iter().map(|c| c.display_name).collect())).await.unwrap();
+    for (n, _) in names {
+        assert!(stored.iter().any(|s| s == n), "{n} in {stored:?}");
+    }
+    let (_, _, html) = admin_get(&h, "/admin/qbo-customers?q=o%27neil", true).await;
+    assert!(html.contains("1 shown") && !html.contains("<td>Zoë"), "{html}");
+
+    // Link a household to "Pat Smith (Alex)", then re-upload without it but with a renamed customer
+    // that shares the stored email.
+    h.db.call(|c| {
+        let snap = db::TtSnapshot {
+            users: vec![db::TtUser { tt_user_id: 7, first_name: "Alex".into(), last_name: "Smith".into(), kind: db::MemberKind::Youth }],
+            events: vec![],
+            attendance: vec![],
+        };
+        let run = db::TtSyncRun {
+            synced_by: ADMIN.into(),
+            synced_at: "2026-10-20T00:00:00Z".into(),
+            start_on: "2026-08-01".into(),
+            end_on: "2027-07-31".into(),
+            event_types: "Campout".into(),
+            users: 1,
+            events: 0,
+            attendees: 0,
+        };
+        db::store_tt_snapshot(c, &snap, &run)?;
+        let hh = db::TtHousehold {
+            tt_household_id: 55,
+            name: "Smith household".into(),
+            line1: String::new(),
+            line2: String::new(),
+            city: String::new(),
+            state: String::new(),
+            zip_code: String::new(),
+        };
+        db::replace_household_memberships(c, 7, &[hh], "2026-10-20T00:00:00Z")?;
+        db::set_household_customer(
+            c,
+            &db::HouseholdCustomer {
+                tt_household_id: 55,
+                display_name: "Pat Smith (Alex)".into(),
+                email_at_link: "pat@example.org".into(),
+                state: db::LinkState::Linked,
+                confirmed_by: ADMIN.into(),
+                confirmed_at: "2026-10-21T00:00:00Z".into(),
+                members_at_link: "7".into(),
+            },
+        )
+    })
+    .await
+    .unwrap();
+    let next = [("Pat Smith-Rivera (Alex)", "PAT@example.org"), ("Pat/Sam Jones (Robin)", ""), ("Pat O'Neil (Jo)", ""), ("Brand New", "")];
+    let (_, loc, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&qbo_customers_xlsx(&next)), None).await;
+    assert!(loc.ends_with("notice=uploaded:2:3:0"), "{loc}");
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Smith household") && html.contains("Pat Smith (Alex)"), "{html}");
+    assert!(
+        html.contains("Possible rename") && html.contains("Pat Smith-Rivera (Alex)") && html.contains("shares the email address pat@example.org"),
+        "{html}"
+    );
+    // Proposal only: the link is unchanged and the old customer is kept, marked missing.
+    let link = h.db.call(|c| db::get_household_customer(c, 55)).await.unwrap().unwrap();
+    assert_eq!(link.display_name, "Pat Smith (Alex)");
+    assert!(html.contains("missing"), "{html}");
+
+    // Returned: the old names come back, so nothing linked is missing any more.
+    let (_, loc, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&qbo_customers_xlsx(&names)), None).await;
+    assert!(loc.ends_with("notice=uploaded:0:2:3"), "{loc}");
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("No linked customer is missing"), "{html}");
+}
+
+#[tokio::test]
+async fn qbo_uploads_refuse_bad_origin_bad_files_and_oversize() {
+    let h = harness();
+    let good = qbo_customers_xlsx(&[("Pat Smith (Alex)", "")]);
+    let (s, _, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&good), Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, html) = qbo_upload(&h, "/admin/qbo-customers", None, None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(html.contains("Choose a file"), "{html}");
+    // Malformed: not a report, a corrupt xlsx, duplicate names.
+    let (s, _, html) = qbo_upload(&h, "/admin/qbo-customers", Some(b"hello,world\n1,2\n"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(html.contains("No header row") && html.contains("Nothing was changed"), "{html}");
+    let (s, _, _) = qbo_upload(&h, "/admin/qbo-customers", Some(b"PK\x03\x04 not really"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let dup = qbo_customers_xlsx(&[("Pat Smith", ""), ("Pat Smith", "")]);
+    let (s, _, html) = qbo_upload(&h, "/admin/qbo-customers", Some(&dup), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(html.contains("&quot;Pat Smith&quot;") && html.contains("more than once"), "{html}");
+    // Oversize.
+    let big = vec![b'a'; 5 * 1024 * 1024 + 1];
+    let (s, _, html) = qbo_upload(&h, "/admin/qbo-customers", Some(&big), None).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(html.contains("larger than 5 MB"), "{html}");
+    let huge = vec![b'a'; 6 * 1024 * 1024];
+    let (s, _, _) = qbo_upload(&h, "/admin/qbo-products", Some(&huge), None).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    // Nothing was stored by any refusal, and a good file still works afterwards.
+    let n = h.db.call(|c| Ok(db::list_qbo_customers(c)?.len())).await.unwrap();
+    assert_eq!(n, 0);
+    let (s, _, _) = qbo_upload(&h, "/admin/qbo-customers", Some(&good), None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn qbo_product_upload_shows_summary_search_and_rate_differences() {
+    let catalog = CATALOG.replace("max_scouts: 3", "max_scouts: 3\n  campout_rate_cents: 4000");
+    let h = harness_with(&catalog);
+    let sample = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/Troop 15_Product_Service List.csv")).unwrap();
+    let (s, loc, _) = qbo_upload(&h, "/admin/qbo-products", Some(&sample), None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/qbo-products?notice=uploaded:112:0:0"));
+    let (_, headers, html) = admin_get(&h, &loc, true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("Uploaded: 112 added, 0 gone, 0 returned"), "{html}");
+    assert!(html.contains("Products (112)") && html.contains("adkdep"), "{html}");
+    assert!(html.contains("differs from campout rate") && html.contains("$40.00"), "{html}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-products?q=adkdep", true).await;
+    assert!(html.contains("1 shown"), "{html}");
+    // Re-upload with two products: the rest are gone.
+    let two = "Product/Service full name,Type\r\nadkdep,Service\r\nNew Camp,Service\r\n";
+    let (_, loc, _) = qbo_upload(&h, "/admin/qbo-products", Some(two.as_bytes()), None).await;
+    assert!(loc.ends_with("notice=uploaded:1:111:0"), "{loc}");
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Gone (111)") && html.contains("Added (1)"), "{html}");
+    // Names with a colon or surrounding spaces are stored verbatim and flagged.
+    let odd = "Product/Service full name,Type\r\n Padded ,Service\r\nCamps:Spring,Service\r\n";
+    qbo_upload(&h, "/admin/qbo-products", Some(odd.as_bytes()), None).await;
+    let (_, _, html) = admin_get(&h, "/admin/qbo-products", true).await;
+    assert!(html.contains("<td> Padded </td>") && html.contains("name has surrounding spaces"), "{html}");
+    assert!(html.contains("Camps:Spring") && html.contains("name contains a colon"), "{html}");
+}
+
+// ---- Household -> customer links ---------------------------------------------------------------
+
+/// POST the link form as a signed-in admin; returns status, Location and body.
+async fn link_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String, String) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/households/link")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(form.to_string())).unwrap()).await.unwrap();
+    let status = resp.status();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, loc, text)
+}
+
+async fn upload_customers(h: &Harness, rows: &[(&str, &str)]) -> String {
+    let (s, loc, _) = qbo_upload(h, "/admin/qbo-customers", Some(&qbo_customers_xlsx(rows)), None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    loc
+}
+
+async fn customer_id(h: &Harness, name: &str) -> i64 {
+    let n = name.to_string();
+    h.db.call(move |c| Ok(db::get_qbo_customer(c, &n)?.unwrap().id)).await.unwrap()
+}
+
+async fn link_of(h: &Harness, hid: i64) -> Option<db::HouseholdCustomer> {
+    h.db.call(move |c| db::get_household_customer(c, hid)).await.unwrap()
+}
+
+async fn exportable(h: &Harness, hid: i64) -> Result<(String, db::CustomerKind), db::NotExportable> {
+    h.db.call(move |c| db::exportable_customer(c, hid)).await.unwrap()
+}
+
+/// Synced households 10 (Alex, Pat; Pat's email is pat@example.com) and 20 (Alex).
+async fn linking_harness(customers: &[(&str, &str)]) -> Harness {
+    let h = tt_harness().await;
+    tt_post(&h, TT_FORM, None).await;
+    upload_customers(&h, customers).await;
+    h
+}
+
+#[tokio::test]
+async fn linking_ranks_candidates_and_exports_only_confirmed_links() {
+    let h = linking_harness(&[("Pat Smith (Alex)", "pat@example.com"), ("Jordan Jones (Robin)", ""), ("Zed Other", "")]).await;
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("<th>QuickBooks customer</th>"), "{html}");
+    assert!(html.contains("unlinked: not billed until linked"), "{html}");
+    assert!(html.contains("Pat Smith (Alex)") && html.contains("shares the email address pat@example.com"), "{html}");
+    assert!(html.contains("Confirm this customer"), "{html}");
+    assert!(!html.contains("Jordan Jones"), "unrelated customers are not suggested: {html}");
+    // Nothing is exportable until the treasurer confirms.
+    assert_eq!(exportable(&h, 10).await, Err(db::NotExportable::Unlinked));
+    assert_eq!(exportable(&h, 20).await, Err(db::NotExportable::Unlinked));
+
+    // Search over all customers: query param, no JS.
+    let (_, _, html) = admin_get(&h, "/admin/households?find=20&q=zed", true).await;
+    assert!(html.contains("Zed Other"), "{html}");
+    let (_, _, html) = admin_get(&h, "/admin/households?find=20&q=nomatch", true).await;
+    assert!(html.contains("No customer in the latest snapshot matches that."), "{html}");
+
+    let cid = customer_id(&h, "Pat Smith (Alex)").await;
+    let (s, loc, _) = link_post(&h, &format!("action=confirm&tt_household_id=10&customer_id={cid}"), None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=linked#h10"));
+    let l = link_of(&h, 10).await.unwrap();
+    assert_eq!(
+        (l.display_name.as_str(), l.email_at_link.as_str(), l.state, l.confirmed_by.as_str(), l.members_at_link.as_str()),
+        ("Pat Smith (Alex)", "pat@example.com", db::LinkState::Linked, ADMIN, "7,8")
+    );
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alex)".to_string(), db::CustomerKind::Existing)));
+    assert_eq!(exportable(&h, 20).await, Err(db::NotExportable::Unlinked));
+    let (_, _, html) = admin_get(&h, "/admin/households?notice=linked", true).await;
+    assert!(html.contains("<strong>linked</strong>") && html.contains("Linked the household to that customer."), "{html}");
+
+    // A customer that is not in the snapshot can't be linked, and a missing id is refused.
+    let (_, loc, _) = link_post(&h, "action=confirm&tt_household_id=20&customer_id=99999", None).await;
+    assert_eq!(loc, "/admin/households?notice=no-customer#h20");
+    assert!(link_of(&h, 20).await.is_none());
+
+    // The customer is renamed in QBO: it goes missing and a close name appears. The rename is
+    // proposed on the customers page but the link is never changed by itself.
+    upload_customers(&h, &[("Pat Smith (Alexander)", "pat@example.com"), ("Jordan Jones (Robin)", "")]).await;
+    assert_eq!(exportable(&h, 10).await, Err(db::NotExportable::Broken));
+    assert_eq!(link_of(&h, 10).await.unwrap().display_name, "Pat Smith (Alex)");
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("broken: customer not in the latest snapshot, not billed"), "{html}");
+    assert!(html.contains("Pat Smith (Alexander)"), "the renamed customer is offered: {html}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-customers", true).await;
+    assert!(html.contains("Possible rename") && html.contains("Pat Smith (Alexander)"), "{html}");
+
+    // Relinking is the treasurer's act; unlinking is always possible.
+    let cid2 = customer_id(&h, "Pat Smith (Alexander)").await;
+    link_post(&h, &format!("action=confirm&tt_household_id=10&customer_id={cid2}"), None).await;
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alexander)".to_string(), db::CustomerKind::Existing)));
+    let (_, loc, _) = link_post(&h, "action=unlink&tt_household_id=10", None).await;
+    assert_eq!(loc, "/admin/households?notice=unlinked#h10");
+    assert_eq!(exportable(&h, 10).await, Err(db::NotExportable::Unlinked));
+    let (_, loc, _) = link_post(&h, "action=unlink&tt_household_id=10", None).await;
+    assert_eq!(loc, "/admin/households?notice=no-link#h10");
+}
+
+#[tokio::test]
+async fn a_customer_shared_by_two_households_needs_explicit_confirmation() {
+    let h = linking_harness(&[("Pat Smith (Alex)", "pat@example.com")]).await;
+    let cid = customer_id(&h, "Pat Smith (Alex)").await;
+    link_post(&h, &format!("action=confirm&tt_household_id=10&customer_id={cid}"), None).await;
+
+    let (_, _, html) = admin_get(&h, "/admin/households?find=20&q=pat", true).await;
+    assert!(html.contains("Already the customer of") && html.contains("name=\"confirm_shared\""), "{html}");
+
+    let (s, loc, _) = link_post(&h, &format!("action=confirm&tt_household_id=20&customer_id={cid}"), None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=shared-unconfirmed#h20"));
+    assert!(link_of(&h, 20).await.is_none());
+
+    let (_, loc, _) = link_post(&h, &format!("action=confirm&tt_household_id=20&customer_id={cid}&confirm_shared=1"), None).await;
+    assert_eq!(loc, "/admin/households?notice=linked#h20");
+    assert_eq!(link_of(&h, 20).await.unwrap().display_name, "Pat Smith (Alex)");
+    // Both households show the shared customer.
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert_eq!(html.matches("Shared customer: also used by").count(), 2, "{html}");
+    assert!(html.contains("<a href=\"#h20\">Smith Other</a>") && html.contains("<a href=\"#h10\">Smith Home</a>"), "{html}");
+}
+
+#[tokio::test]
+async fn a_new_customer_becomes_linked_when_its_exact_name_is_uploaded() {
+    let h = linking_harness(&[("Zed Other", "")]).await;
+    // Suggested name: first adult by name and the scouts' first names.
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("value=\"Pat Smith (Alex)\""), "{html}");
+
+    let (s, loc, _) = link_post(&h, "action=new&tt_household_id=10&new_name=Pat+Smith+%28Alex%29", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=new#h10"));
+    let l = link_of(&h, 10).await.unwrap();
+    assert_eq!((l.state, l.display_name.as_str(), l.email_at_link.as_str()), (db::LinkState::New, "Pat Smith (Alex)", ""));
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alex)".to_string(), db::CustomerKind::New)));
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("new: to be created in QuickBooks"), "{html}");
+
+    // A near miss does not promote it.
+    let loc = upload_customers(&h, &[("Zed Other", ""), ("Pat Smith (Alexander)", "")]).await;
+    assert_eq!(loc, "/admin/qbo-customers?notice=uploaded:1:0:0");
+    assert_eq!(link_of(&h, 10).await.unwrap().state, db::LinkState::New);
+
+    // The exact name does, keeping who confirmed it and picking up the email cell.
+    let loc = upload_customers(&h, &[("Zed Other", ""), ("Pat Smith (Alex)", "pat@example.com")]).await;
+    assert_eq!(loc, "/admin/qbo-customers?notice=uploaded:1:1:0:1");
+    let l = link_of(&h, 10).await.unwrap();
+    assert_eq!((l.state, l.confirmed_by.as_str(), l.email_at_link.as_str()), (db::LinkState::Linked, ADMIN, "pat@example.com"));
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alex)".to_string(), db::CustomerKind::Existing)));
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("1 household(s) waiting for a new customer are now linked to it."), "{html}");
+}
+
+#[tokio::test]
+async fn new_customer_names_are_validated_and_collisions_refused() {
+    let h = linking_harness(&[("Jo Lee", ""), ("Pat Smith (Alex)", "")]).await;
+    for (body, why) in [
+        ("new_name=+jo+++LEE+".to_string(), "equals an existing name after trimming and case"),
+        ("new_name=".to_string(), "empty"),
+        ("new_name=A%3AB".to_string(), "colon"),
+        ("new_name=Tab%09Name".to_string(), "tab"),
+        ("new_name=Line%0ABreak".to_string(), "line break"),
+        (format!("new_name={}", "x".repeat(101)), "too long"),
+    ] {
+        let (s, _, text) = link_post(&h, &format!("action=new&tt_household_id=10&{body}"), None).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {text}");
+        assert!(text.contains("Cannot use that name"), "{why}: {text}");
+        assert!(link_of(&h, 10).await.is_none(), "{why}");
+    }
+    // Similar but not equal: a warning that needs a second, explicit submit.
+    let (s, _, text) = link_post(&h, "action=new&tt_household_id=10&new_name=Lee%2C+Jo", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(text.contains("Similar customer exists") && text.contains("Jo Lee") && text.contains("confirm_similar"), "{text}");
+    assert!(link_of(&h, 10).await.is_none());
+    let (s, loc, _) = link_post(&h, "action=new&tt_household_id=10&new_name=Lee%2C+Jo&confirm_similar=1", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/households?notice=new#h10"));
+    assert_eq!(link_of(&h, 10).await.unwrap().display_name, "Lee, Jo");
+    // Two households can't both wait to create the same customer.
+    let (s, _, text) = link_post(&h, "action=new&tt_household_id=20&new_name=lee%2C++jo&confirm_similar=1", None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(link_of(&h, 20).await.is_none());
+    // Spaces are collapsed in what is stored.
+    link_post(&h, "action=new&tt_household_id=20&new_name=+Kim++Park+%28Sam%29+", None).await;
+    assert_eq!(link_of(&h, 20).await.unwrap().display_name, "Kim Park (Sam)");
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn link_posts_check_origin_and_session_and_are_audited() {
+    let h = linking_harness(&[("Pat Smith (Alex)", "pat@example.com")]).await;
+    let cid = customer_id(&h, "Pat Smith (Alex)").await;
+    let form = format!("action=confirm&tt_household_id=10&customer_id={cid}");
+    let (s, _, _) = link_post(&h, &form, Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(link_of(&h, 10).await.is_none());
+    let (s, _, _) = link_post(&h, "action=new&tt_household_id=10&new_name=Kim+Park", Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = link_post(&h, "action=unlink&tt_household_id=10", Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Signed out: bounced to sign-in, nothing changes.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/households/link")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form.clone()))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.headers().get("location").unwrap(), "/admin");
+    assert!(link_of(&h, 10).await.is_none());
+
+    // Each change leaves a log line naming the admin, and never the customer's name.
+    let buf = LogBuf::default();
+    let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    link_post(&h, &form, None).await;
+    link_post(&h, "action=ack&tt_household_id=10", None).await;
+    link_post(&h, "action=unlink&tt_household_id=10", None).await;
+    link_post(&h, "action=new&tt_household_id=10&new_name=Kim+Park", None).await;
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    for line in ["household linked to QBO customer", "household membership change acknowledged", "household unlinked from QBO customer", "household set to create a new QBO customer"] {
+        assert!(log.lines().any(|l| l.contains(line) && l.contains(ADMIN)), "{line} in {log}");
+    }
+    assert!(!log.contains("Pat Smith") && !log.contains("Kim Park"), "{log}");
+}
+
+#[tokio::test]
+async fn membership_changes_after_confirmation_are_flagged_until_acknowledged() {
+    let details = default_tt_details();
+    let h = tt_harness_with(details.clone()).await;
+    tt_post(&h, TT_FORM, None).await;
+    upload_customers(&h, &[("Pat Smith (Alex)", "pat@example.com")]).await;
+    let cid = customer_id(&h, "Pat Smith (Alex)").await;
+    link_post(&h, &format!("action=confirm&tt_household_id=10&customer_id={cid}"), None).await;
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(!html.contains("Membership changed since confirmed"), "{html}");
+
+    // Pat leaves household 10 in TroopTrack.
+    details.lock().unwrap().insert(8, user_detail(json!([])));
+    tt_post(&h, TT_FORM, None).await;
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(html.contains("Membership changed since confirmed"), "{html}");
+    // The link is kept, and still exportable: the flag asks for a second look, it doesn't block.
+    assert_eq!(exportable(&h, 10).await, Ok(("Pat Smith (Alex)".to_string(), db::CustomerKind::Existing)));
+    assert_eq!(link_of(&h, 10).await.unwrap().members_at_link, "7,8");
+
+    let confirmed_at = link_of(&h, 10).await.unwrap().confirmed_at;
+    let (_, loc, _) = link_post(&h, "action=ack&tt_household_id=10", None).await;
+    assert_eq!(loc, "/admin/households?notice=acked#h10");
+    let l = link_of(&h, 10).await.unwrap();
+    assert_eq!((l.members_at_link.as_str(), l.confirmed_at), ("7", confirmed_at));
+    let (_, _, html) = admin_get(&h, "/admin/households", true).await;
+    assert!(!html.contains("Membership changed since confirmed"), "{html}");
+}
+
+// ---- QBO invoice export (campout products, preview, generate, download, void) -----------------
+
+const EXPORT_CATALOG_EXTRA: &str = "  campout_rate_cents: 4000\nqbo_invoices:\n  terms: \"Due on receipt\"\n  number_prefix: \"C\"\n  first_number: 1001\n  note_to_customer: \"Thanks\"\n";
+
+fn export_catalog() -> String {
+    format!("{CATALOG}{EXPORT_CATALOG_EXTRA}")
+}
+
+fn up_record(by: &str) -> db::UploadRecord {
+    db::UploadRecord { uploaded_by: by.into(), uploaded_at: "2026-10-01T00:00:00Z".into(), report_stamp: None, sha256: "x".into() }
+}
+
+fn hh(id: i64, name: &str) -> db::TtHousehold {
+    db::TtHousehold { tt_household_id: id, name: name.into(), line1: String::new(), line2: String::new(), city: String::new(), state: String::new(), zip_code: String::new() }
+}
+
+fn set_link(c: &rusqlite::Connection, hid: i64, name: &str, state: db::LinkState) {
+    db::set_household_customer(
+        c,
+        &db::HouseholdCustomer {
+            tt_household_id: hid,
+            display_name: name.into(),
+            email_at_link: String::new(),
+            state,
+            confirmed_by: ADMIN.into(),
+            confirmed_at: "2026-10-01T00:00:00Z".into(),
+            members_at_link: String::new(),
+        },
+    )
+    .unwrap();
+}
+
+fn cust(name: &str) -> db::QboCustomerRow {
+    db::QboCustomerRow { display_name: name.into(), emails: String::new(), full_name: String::new(), phone: String::new(), billing_address: String::new() }
+}
+
+fn prod(name: &str, description: &str) -> db::QboProductRow {
+    db::QboProductRow { full_name: name.into(), product_type: "Service".into(), description: description.into(), sales_price: None }
+}
+
+/// Invented troop: scouts 7 (Smith, existing customer), 8 (Jones, new customer), 9 (Brown, customer
+/// vanished from the snapshot), 13 (Park, unlinked), 11 (no household), 12 (two households, no
+/// choice). Events 101 (everyone) and 102 (scout 7). Only 101 has a product.
+async fn export_harness() -> Harness {
+    let h = harness_with(&export_catalog());
+    let user = |id: i64, first: &str, last: &str, kind| db::TtUser { tt_user_id: id, first_name: first.into(), last_name: last.into(), kind };
+    let event = |id: i64, title: &str, at: &str| db::TtEvent {
+        tt_event_id: id,
+        title: title.into(),
+        event_type: "Campout".into(),
+        activity_at: Some(at.into()),
+        end_at: None,
+    };
+    let att = |e: i64, u: i64| db::TtAttendance { tt_event_id: e, tt_user_id: u, name: String::new(), rsvp_status: None, attended: true };
+    let snap = db::TtSnapshot {
+        users: vec![
+            user(7, "Robert", "Smith", db::MemberKind::Youth),
+            user(8, "Alex", "Jones", db::MemberKind::Youth),
+            user(9, "Katie", "Brown", db::MemberKind::Youth),
+            user(11, "Sam", "Nohome", db::MemberKind::Youth),
+            user(12, "Dana", "Fox", db::MemberKind::Youth),
+            user(13, "Lee", "Park", db::MemberKind::Youth),
+        ],
+        events: vec![
+            event(101, "Fall Campout", "2026-09-18T18:00:00.000-04:00"),
+            event(102, "Klondike Derby", "2026-10-16T18:00:00.000-04:00"),
+        ],
+        attendance: vec![att(101, 7), att(101, 8), att(101, 9), att(101, 11), att(101, 12), att(101, 13), att(102, 7)],
+    };
+    let run = db::TtSyncRun {
+        synced_by: ADMIN.into(),
+        synced_at: "2026-10-20T00:00:00Z".into(),
+        start_on: "2026-08-01".into(),
+        end_on: "2027-07-31".into(),
+        event_types: "Campout".into(),
+        users: 6,
+        events: 2,
+        attendees: 7,
+    };
+    h.db
+        .call(move |c| {
+            db::store_tt_snapshot(c, &snap, &run)?;
+            for (uid, hs) in [
+                (7, vec![hh(20, "Smith")]),
+                (8, vec![hh(21, "Jones")]),
+                (9, vec![hh(22, "Brown")]),
+                (12, vec![hh(24, "Fox A"), hh(25, "Fox B")]),
+                (13, vec![hh(26, "Park")]),
+            ] {
+                db::replace_household_memberships(c, uid, &hs, "2026-10-01T00:00:00Z")?;
+            }
+            db::upsert_qbo_customers(c, &[cust("Smith, Pat (Robert)"), cust("Brown Family")], &up_record(ADMIN))?;
+            set_link(c, 20, "Smith, Pat (Robert)", db::LinkState::Linked);
+            set_link(c, 21, "Alex Jones' Dad (Alex)", db::LinkState::New);
+            set_link(c, 22, "Brown Family", db::LinkState::Linked);
+            // Brown Family disappears from QBO: household 22 is now broken.
+            db::upsert_qbo_customers(c, &[cust("Smith, Pat (Robert)")], &up_record(ADMIN))?;
+            db::upsert_qbo_products(c, &[prod("Fall Camp", "September campout"), prod("Klondike", "Derby in October"), prod("Cat:Spring", "")], &up_record(ADMIN))?;
+            db::set_campout_product(c, 101, "Fall Camp", ADMIN, "2026-10-01T00:00:00Z")
+        })
+        .await
+        .unwrap();
+    h
+}
+
+/// The `preview_hash` the generate form on the page currently carries.
+async fn page_hash(h: &Harness) -> String {
+    let (_, _, html) = admin_get(h, "/admin/qbo-export?year=2026-2027", true).await;
+    let at = html.find("name=\"preview_hash\" value=\"").expect("hash on page") + "name=\"preview_hash\" value=\"".len();
+    html[at..].split('"').next().unwrap().to_string()
+}
+
+/// Posts to the export page. A `generate` form gets the hash the page shows right now, as a
+/// browser would send it, unless the test supplies its own.
+async fn export_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let form = if form.contains("action=generate") && !form.contains("preview_hash=") && origin.is_none() {
+        format!("{form}&preview_hash={}", page_hash(h).await)
+    } else {
+        form.to_string()
+    };
+    let form = form.as_str();
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/qbo-export")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let resp = h.app.clone().oneshot(b.body(Body::from(format!("year=2026-2027&{form}"))).unwrap()).await.unwrap();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    (resp.status(), loc)
+}
+
+type InvoiceRow = (i64, i64, String, Option<i64>, Option<String>, Option<String>);
+
+async fn invoice_rows(h: &Harness) -> Vec<InvoiceRow> {
+    h.db
+        .call(|c| {
+            c.prepare("SELECT tt_event_id, tt_user_id, invoice_number, qbo_batch_id, qbo_customer, qbo_product FROM campout_invoices ORDER BY invoice_number, tt_event_id, tt_user_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+async fn stored_file(h: &Harness, batch: i64, seq: i64) -> String {
+    h.db.call(move |c| c.query_row("SELECT body FROM qbo_export_files WHERE batch_id = ?1 AND seq = ?2", [batch, seq], |r| r.get(0))).await.unwrap()
+}
+
+async fn last_number(h: &Harness) -> i64 {
+    h.db.call(|c| c.query_row("SELECT last_number FROM invoice_counter", [], |r| r.get(0))).await.unwrap()
+}
+
+#[tokio::test]
+async fn export_preview_splits_ready_from_held_back_with_a_reason_per_line() {
+    let h = export_harness().await;
+    let (s, headers, _) = admin_get(&h, "/admin/qbo-export", false).await;
+    assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"));
+    let (_, headers, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("Ready (2 invoices)"), "{html}");
+    assert!(html.contains("Smith, Pat (Robert)") && html.contains("Alex Jones' Dad (Alex)"), "{html}");
+    assert!(html.contains("Held back (5 lines)"), "{html}");
+    for reason in [
+        "not in any TroopTrack household",
+        "several households and no billing household chosen",
+        "not linked to a QBO customer yet",
+        "missing from the latest customer snapshot",
+        "campout has no QBO product chosen",
+    ] {
+        assert!(html.contains(reason), "{reason} in {html}");
+    }
+    assert!(html.contains("existing customers") && html.contains("NEW customers"), "{html}");
+    assert!(html.contains("snapshot: uploaded"), "{html}");
+    assert!(html.contains("Suggested"), "{html}");
+    // Nothing is written by looking.
+    assert!(invoice_rows(&h).await.is_empty());
+    assert_eq!(last_number(&h).await, 0);
+}
+
+#[tokio::test]
+async fn export_generate_marks_campouts_invoiced_and_a_second_generate_is_empty() {
+    let h = export_harness().await;
+    let (s, loc) = export_post(&h, "action=generate", None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(loc, "/admin/qbo-export?year=2026-2027&notice=generated%3A1%3A2%3A2%3A2", "{loc}");
+    // Existing customers first, then new; one number per household invoice.
+    assert_eq!(
+        invoice_rows(&h).await,
+        vec![
+            (101, 7, "C1001".into(), Some(1), Some("Smith, Pat (Robert)".into()), Some("Fall Camp".into())),
+            (101, 8, "C1002".into(), Some(1), Some("Alex Jones' Dad (Alex)".into()), Some("Fall Camp".into())),
+        ]
+    );
+    let amounts: Vec<Option<i64>> = h
+        .db
+        .call(|c| c.prepare("SELECT amount_cents FROM campout_invoices ORDER BY invoice_number")?.query_map([], |r| r.get(0))?.collect())
+        .await
+        .unwrap();
+    assert_eq!(amounts, vec![Some(4000), Some(4000)]);
+    let existing = stored_file(&h, 1, 1).await;
+    let new = stored_file(&h, 1, 2).await;
+    assert!(existing.starts_with("*InvoiceNo,*Customer,"), "{existing}");
+    assert!(existing.contains("C1001,\"Smith, Pat (Robert)\",10/01/2026,10/01/2026,Due on receipt,,Campouts 2026-2027,Fall Camp,Robert Smith: Fall Campout (9/18/2026),1,40.00,40.00,09/18/2026,Thanks"), "{existing}");
+    assert!(!existing.contains("Jones") && new.contains("C1002,Alex Jones' Dad (Alex),"), "{new}");
+
+    // Byte-identical download with the right headers.
+    for (seq, body) in [(1, &existing), (2, &new)] {
+        let req = Request::builder().uri(format!("/admin/qbo-export/file/1/{seq}")).header("cookie", admin_cookie(&h)).body(Body::empty()).unwrap();
+        let resp = h.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let hd = resp.headers().clone();
+        assert_eq!(hd.get("content-type").unwrap(), "text/csv; charset=utf-8");
+        assert_eq!(hd.get("cache-control").unwrap(), "no-store");
+        assert!(hd.get("content-disposition").unwrap().to_str().unwrap().starts_with("attachment; filename=\"qbo-batch1-"));
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), body.as_bytes());
+        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+    }
+    let req = Request::builder().uri("/admin/qbo-export/file/1/1").body(Body::empty()).unwrap();
+    assert_eq!(h.app.clone().oneshot(req).await.unwrap().status(), StatusCode::SEE_OTHER);
+    let (s, _, _) = admin_get(&h, "/admin/qbo-export/file/1/9", true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Second generate: nothing, no numbers consumed, no batch.
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert_eq!(loc, "/admin/qbo-export?year=2026-2027&notice=nothing");
+    assert_eq!(last_number(&h).await, 1002);
+    assert_eq!(count(&h, "qbo_export_batches").await, 1);
+    assert_eq!(invoice_rows(&h).await.len(), 2);
+
+    // The page lists the batch with instructions; /admin/invoices shows where a number came from.
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    for want in ["Batch 1", "MM/DD/YYYY", "Custom transaction numbers", "Tick \"add new customers\" ONLY for file 2", "Fall Camp", "C1001 to C1001", "$40.00"] {
+        assert!(html.contains(want), "{want} in {html}");
+    }
+    let (_, _, inv) = admin_get(&h, "/admin/invoices?year=2026-2027&show=all", true).await;
+    assert!(inv.contains("export batch 1"), "{inv}");
+}
+
+#[tokio::test]
+async fn export_holds_back_a_campout_without_a_product_until_it_is_named() {
+    let h = export_harness().await;
+    export_post(&h, "action=generate", None).await;
+    // Scout 7's Klondike line waited; name the product and it is billed in a later export.
+    let (_, loc) = export_post(&h, "action=set_product&event_id=102&product=Klondike", None).await;
+    assert!(loc.ends_with("notice=product-set"), "{loc}");
+    export_post(&h, "action=generate", None).await;
+    let rows = invoice_rows(&h).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2], (102, 7, "C1003".into(), Some(2), Some("Smith, Pat (Robert)".into()), Some("Klondike".into())));
+    // The first batch still carries the name it was billed under after a later product change.
+    export_post(&h, "action=set_product&event_id=101&product=Cat%3ASpring&share_ok=1", None).await;
+    assert_eq!(invoice_rows(&h).await[0].5.as_deref(), Some("Fall Camp"));
+    assert!(stored_file(&h, 1, 1).await.contains(",Fall Camp,"));
+}
+
+#[tokio::test]
+async fn export_void_makes_campouts_due_again_and_numbers_continue() {
+    let h = export_harness().await;
+    export_post(&h, "action=generate", None).await;
+    let (_, loc) = export_post(&h, "action=void&batch_id=1", None).await;
+    assert!(loc.ends_with("notice=void-unconfirmed"), "{loc}");
+    assert_eq!(invoice_rows(&h).await.len(), 2);
+
+    // A hand-recorded replacement for one of the campouts is left alone by the void.
+    h.db.call(|c| db::record_campout_invoice(c, 8, &[101], "HAND-1", None, ADMIN, "2026-10-02T00:00:00Z")).await.unwrap();
+    let (_, loc) = export_post(&h, "action=void&batch_id=1&confirm=yes", None).await;
+    assert!(loc.ends_with("notice=voided%3A1"), "{loc}");
+    assert_eq!(invoice_rows(&h).await, vec![(101, 8, "HAND-1".into(), None, None, None)]);
+    let (_, loc) = export_post(&h, "action=void&batch_id=1&confirm=yes", None).await;
+    assert!(loc.ends_with("notice=already-voided"), "{loc}");
+    let (_, loc) = export_post(&h, "action=void&batch_id=77&confirm=yes", None).await;
+    assert!(loc.ends_with("notice=void-gone"), "{loc}");
+
+    // Voided batch: the file is kept for audit but no longer offered.
+    let (s, _, body) = admin_get(&h, "/admin/qbo-export/file/1/1", true).await;
+    assert_eq!(s, StatusCode::GONE);
+    assert!(body.contains("was voided") && !body.contains("C1001"), "{body}");
+    assert!(stored_file(&h, 1, 1).await.contains("C1001"));
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export", true).await;
+    assert!(html.contains("VOIDED"), "{html}");
+    assert!(!html.contains("/admin/qbo-export/file/1/"), "{html}");
+
+    // Scout 7 is due again and gets the next number, never C1001/C1002.
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(invoice_rows(&h).await.iter().map(|r| r.2.clone()).collect::<Vec<_>>(), vec!["C1003", "HAND-1"]);
+    assert_eq!(last_number(&h).await, 1003);
+    assert_eq!(count(&h, "qbo_export_batches").await, 2);
+}
+
+#[tokio::test]
+async fn export_failure_mid_transaction_records_nothing_and_uses_no_numbers() {
+    let h = export_harness().await;
+    h.db
+        .call(|c| {
+            c.execute_batch("CREATE TRIGGER boom BEFORE INSERT ON campout_invoices WHEN NEW.tt_user_id = 8 BEGIN SELECT RAISE(ABORT, 'boom'); END;")
+        })
+        .await
+        .unwrap();
+    let (s, _) = export_post(&h, "action=generate", None).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(invoice_rows(&h).await.is_empty());
+    assert_eq!(last_number(&h).await, 0);
+    assert_eq!(count(&h, "qbo_export_batches").await, 0);
+    assert_eq!(count(&h, "qbo_export_files").await, 0);
+    h.db.call(|c| c.execute_batch("DROP TRIGGER boom")).await.unwrap();
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.contains("generated"), "{loc}");
+    assert_eq!(invoice_rows(&h).await[0].2, "C1001");
+}
+
+#[tokio::test]
+async fn export_refuses_without_snapshots_or_config_and_explains() {
+    // No qbo_invoices block.
+    let h = harness_with(&CATALOG.replace("max_scouts: 3", "max_scouts: 3\n  campout_rate_cents: 4000"));
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export", true).await;
+    assert!(html.contains("No <code>qbo_invoices</code> block"), "{html}");
+    assert!(html.contains("No QBO customer snapshot") && html.contains("No QBO product snapshot"), "{html}");
+    assert!(html.contains("disabled"), "{html}");
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.ends_with("notice=refused"), "{loc}");
+    // Config present but no snapshots: still refused and nothing written.
+    let h = harness_with(&export_catalog());
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.ends_with("notice=refused"), "{loc}");
+    assert_eq!((count(&h, "qbo_export_batches").await, last_number(&h).await), (0, 0));
+    let (s, _) = export_post(&h, "action=nonsense", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = admin_get(&h, "/admin/qbo-export?year=soon", true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn export_product_picks_come_from_the_snapshot_and_sharing_needs_confirmation() {
+    let h = export_harness().await;
+    let notice = |r: (StatusCode, String)| r.1.rsplit("notice=").next().unwrap().to_string();
+    assert_eq!(notice(export_post(&h, "action=set_product&event_id=102&product=Typed+freely", None).await), "bad-product");
+    assert_eq!(notice(export_post(&h, "action=set_product&event_id=102&product=", None).await), "bad-product");
+    assert_eq!(notice(export_post(&h, "action=set_product&event_id=999&product=Klondike", None).await), "bad-event");
+    // Fall Camp is already used by 101.
+    assert_eq!(notice(export_post(&h, "action=set_product&event_id=102&product=Fall+Camp", None).await), "product-shared");
+    assert_eq!(notice(export_post(&h, "action=set_product&event_id=102&product=Fall+Camp&share_ok=1", None).await), "product-set");
+    assert_eq!(notice(export_post(&h, "action=set_product&event_id=102&product=Cat%3ASpring", None).await), "product-set-colon");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export", true).await;
+    assert!(html.contains("contains a colon"), "{html}");
+    assert_eq!(notice(export_post(&h, "action=clear_product&event_id=102", None).await), "product-cleared");
+    assert!(h.db.call(|c| db::get_campout_product(c, 102)).await.unwrap().is_none());
+
+    // A product that vanishes from the snapshot holds its campout back.
+    h.db.call(|c| db::upsert_qbo_products(c, &[prod("Klondike", "")], &up_record(ADMIN)).map(|_| ())).await.unwrap();
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export", true).await;
+    assert!(html.contains("is not in the latest product snapshot"), "{html}");
+    assert!(html.contains("Ready (0 invoices)"), "{html}");
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.ends_with("notice=nothing"), "{loc}");
+}
+
+#[tokio::test]
+async fn export_posts_check_origin_and_session_and_are_audited_without_names() {
+    let h = export_harness().await;
+    for form in ["action=generate", "action=void&batch_id=1&confirm=yes", "action=set_product&event_id=102&product=Klondike", "action=clear_product&event_id=101"] {
+        let (s, _) = export_post(&h, form, Some("https://evil.example")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{form}");
+    }
+    assert!(invoice_rows(&h).await.is_empty() && count(&h, "qbo_export_batches").await == 0);
+    assert!(h.db.call(|c| db::get_campout_product(c, 102)).await.unwrap().is_none());
+    assert!(h.db.call(|c| db::get_campout_product(c, 101)).await.unwrap().is_some());
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/qbo-export")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("year=2026-2027&action=generate"))
+        .unwrap();
+    assert_eq!(h.app.clone().oneshot(req).await.unwrap().headers().get("location").unwrap(), "/admin");
+    assert_eq!(count(&h, "qbo_export_batches").await, 0);
+
+    // A process-wide subscriber (a thread-local one races with other tests' callsite registration);
+    // only this module's lines are inspected, so parallel tests cannot disturb the checks.
+    static LOG: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
+    let buf = LOG
+        .get_or_init(|| {
+            let b = LogBuf::default();
+            let sub = tracing_subscriber::fmt().with_writer(b.clone()).with_ansi(false).finish();
+            let _ = tracing::subscriber::set_global_default(sub);
+            b
+        })
+        .clone();
+    export_post(&h, "action=set_product&event_id=102&product=Klondike", None).await;
+    export_post(&h, "action=generate", None).await;
+    admin_get(&h, "/admin/qbo-export/file/1/1", true).await;
+    export_post(&h, "action=void&batch_id=1&confirm=yes", None).await;
+    export_post(&h, "action=clear_product&event_id=102", None).await;
+    let log: String = String::from_utf8(buf.0.lock().unwrap().clone())
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("t15_fundraiser::admin_export"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for line in ["QBO campout product set", "QBO export batch generated", "QBO export batch voided", "QBO campout product cleared", "QBO export file downloaded"] {
+        assert!(log.lines().any(|l| l.contains(line) && l.contains(ADMIN)), "{line} in {log}");
+    }
+    for name in ["Smith", "Jones", "Robert", "Alex", "Pat"] {
+        assert!(!log.contains(name), "{name} in {log}");
+    }
+}
+
+async fn insert_unlinked_paid_fee(h: &Harness) {
+    let row = db::AnnualFeeRow {
+        payment_id: "af_unlinked".into(),
+        line_no: 0,
+        status: shared::FeeStatus::Paid,
+        review_reason: None,
+        scouting_year: "2026-2027".into(),
+        scout_first_name: "Alex".into(),
+        scout_last_name: "Jones".into(),
+        amount_cents: 5000,
+        payer_name: "Pat Payer".into(),
+        payer_email: "payer@example.com".into(),
+        stripe_session_id: "cs_unlinked".into(),
+        stripe_payment_intent_id: None,
+        paid_at: "2026-09-01T12:00:00Z".into(),
+    };
+    h.db.call(move |c| db::insert_fee_payment(c, None, &[row], "now")).await.unwrap();
+}
+
+#[tokio::test]
+async fn export_refuses_while_paid_fees_are_unlinked_unless_overridden() {
+    let h = export_harness().await;
+    insert_unlinked_paid_fee(&h).await;
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("not linked to a TroopTrack scout yet") && html.contains("/admin/scout-matching?year=2026-2027"), "{html}");
+    assert!(html.contains("name=\"override_unlinked\""), "{html}");
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.ends_with("notice=unlinked-fees"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty());
+    assert_eq!((count(&h, "qbo_export_batches").await, last_number(&h).await), (0, 0));
+    let (_, loc) = export_post(&h, "action=generate&override_unlinked=1", None).await;
+    assert!(loc.contains("notice=generated"), "{loc}");
+    assert_eq!(invoice_rows(&h).await.len(), 2);
+    // With nothing unlinked there is no checkbox.
+    let h = export_harness().await;
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(!html.contains("override_unlinked"), "{html}");
+}
+
+#[tokio::test]
+async fn export_generate_is_bound_to_the_preview_that_was_shown() {
+    let h = export_harness().await;
+    let hash = page_hash(&h).await;
+    assert_eq!(hash, page_hash(&h).await, "stable between loads");
+    // Scout 9's household is relinked after the preview was shown: a third invoice would appear.
+    h.db
+        .call(|c| {
+            db::upsert_qbo_customers(c, &[cust("Smith, Pat (Robert)"), cust("Brown Family")], &up_record(ADMIN))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_ne!(hash, page_hash(&h).await);
+    let (_, loc) = export_post(&h, &format!("action=generate&preview_hash={hash}"), None).await;
+    assert!(loc.ends_with("notice=preview-changed"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty());
+    assert_eq!((count(&h, "qbo_export_batches").await, last_number(&h).await), (0, 0));
+    // A product change between preview and generate is refused too.
+    let hash = page_hash(&h).await;
+    export_post(&h, "action=set_product&event_id=101&product=Cat%3ASpring", None).await;
+    let (_, loc) = export_post(&h, &format!("action=generate&preview_hash={hash}"), None).await;
+    assert!(loc.ends_with("notice=preview-changed"), "{loc}");
+    // A missing hash is refused; the fresh hash is accepted.
+    let (_, loc) = export_post(&h, "action=generate&preview_hash=", None).await;
+    assert!(loc.ends_with("notice=preview-changed"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty());
+    let fresh = page_hash(&h).await;
+    let (_, loc) = export_post(&h, &format!("action=generate&preview_hash={fresh}"), None).await;
+    assert!(loc.contains("notice=generated"), "{loc}");
+    assert!(invoice_rows(&h).await.iter().all(|r| r.5.as_deref() == Some("Cat:Spring")));
+}
+
+#[tokio::test]
+async fn export_preview_tags_inactive_scouts() {
+    let h = export_harness().await;
+    h.db.call(|c| c.execute("UPDATE tt_users SET active = 0 WHERE tt_user_id = 8", [])).await.unwrap();
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("Alex Jones <span class=\"dup\">inactive</span>"), "{html}");
+    assert!(!html.contains("Robert Smith <span class=\"dup\">inactive</span>"), "{html}");
+}
+
+/// Scout 7 (Smith) paid the annual fee, linked to their TroopTrack record.
+async fn make_smith_a_paid_member(h: &Harness) {
+    let row = db::AnnualFeeRow {
+        payment_id: "af_smith".into(),
+        line_no: 0,
+        status: shared::FeeStatus::Paid,
+        review_reason: None,
+        scouting_year: "2026-2027".into(),
+        scout_first_name: "Robert".into(),
+        scout_last_name: "Smith".into(),
+        amount_cents: 5000,
+        payer_name: "Pat Smith".into(),
+        payer_email: "smith@example.com".into(),
+        stripe_session_id: "cs_smith".into(),
+        stripe_payment_intent_id: None,
+        paid_at: "2026-09-01T12:00:00Z".into(),
+    };
+    h.db
+        .call(move |c| {
+            db::insert_fee_payment(c, None, &[row], "now")?;
+            let id: i64 = c.query_row("SELECT id FROM annual_fees WHERE payment_id = 'af_smith'", [], |r| r.get(0))?;
+            assert!(db::link_manual(c, id, 7, ADMIN, "now")?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn surcharge_rows(h: &Harness) -> Vec<(i64, i64, String, i64)> {
+    h.db
+        .call(|c| {
+            c.prepare("SELECT surcharge_id, tt_user_id, invoice_number, amount_cents FROM surcharge_invoices ORDER BY invoice_number, tt_user_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn surcharges_are_extra_lines_for_every_attendee_including_annual_fee_payers() {
+    let h = export_harness().await;
+    make_smith_a_paid_member(&h).await;
+    let (_, loc) = export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=%2415", None).await;
+    assert!(loc.ends_with("notice=surcharge-added"), "{loc}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("+ surcharge: Lodging") && html.contains("15.00"), "{html}");
+    export_post(&h, "action=generate", None).await;
+    // The paid scout owes the surcharge only; the unpaid scout owes the fee and the surcharge.
+    assert_eq!(invoice_rows(&h).await.iter().map(|r| r.1).collect::<Vec<_>>(), vec![8]);
+    assert_eq!(
+        surcharge_rows(&h).await,
+        vec![(1, 7, "C1001".to_string(), 1500), (1, 8, "C1002".to_string(), 1500)]
+    );
+    let existing = stored_file(&h, 1, 1).await;
+    let new = stored_file(&h, 1, 2).await;
+    assert!(
+        existing.contains("Robert Smith: Fall Campout (9/18/2026) - surcharge: Lodging,1,15.00,15.00,09/18/2026"),
+        "{existing}"
+    );
+    assert_eq!(new.matches("Fall Camp,").count(), 2, "{new}");
+    assert!(new.contains("40.00,40.00") && new.contains("- surcharge: Lodging,1,15.00,15.00"), "{new}");
+    // Billed once only.
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.contains("notice=generated") || loc.ends_with("notice=nothing"), "{loc}");
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    // Billed surcharges cannot be removed.
+    let (_, loc) = export_post(&h, "action=delete_surcharge&surcharge_id=1", None).await;
+    assert!(loc.ends_with("notice=surcharge-billed"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 1);
+}
+
+#[tokio::test]
+async fn voiding_a_batch_makes_its_surcharges_due_again_and_numbers_are_not_reused() {
+    let h = export_harness().await;
+    make_smith_a_paid_member(&h).await;
+    export_post(&h, "action=add_surcharge&event_id=101&label=Food&amount=12.50", None).await;
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    let (_, loc) = export_post(&h, "action=void&batch_id=1&confirm=yes", None).await;
+    assert!(loc.contains("notice=voided"), "{loc}");
+    assert!(surcharge_rows(&h).await.is_empty());
+    assert!(invoice_rows(&h).await.is_empty());
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(surcharge_rows(&h).await.iter().map(|r| r.2.clone()).collect::<Vec<_>>(), vec!["C1003", "C1004"]);
+}
+
+#[tokio::test]
+async fn surcharge_input_is_validated_and_an_unbilled_one_can_be_removed() {
+    let h = export_harness().await;
+    for form in [
+        "label=&amount=5",
+        "label=Lodging&amount=0",
+        "label=Lodging&amount=-3",
+        "label=Lodging&amount=1.234",
+        "label=Lodging&amount=abc",
+        "label=Lodging&amount=20000",
+        "label=Lo%0Adging&amount=5",
+    ] {
+        let (_, loc) = export_post(&h, &format!("action=add_surcharge&event_id=101&{form}"), None).await;
+        assert!(loc.ends_with("notice=bad-surcharge"), "{form}: {loc}");
+    }
+    let (_, loc) = export_post(&h, "action=add_surcharge&event_id=999&label=Lodging&amount=5", None).await;
+    assert!(loc.ends_with("notice=bad-event"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 0);
+    export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=5", None).await;
+    let (_, loc) = export_post(&h, "action=delete_surcharge&surcharge_id=1", None).await;
+    assert!(loc.ends_with("notice=surcharge-removed"), "{loc}");
+    assert_eq!(count(&h, "campout_surcharges").await, 0);
+}
+
+#[tokio::test]
+async fn an_unbillable_campout_owes_no_fee_and_no_surcharges_until_made_billable_again() {
+    let h = export_harness().await;
+    export_post(&h, "action=add_surcharge&event_id=101&label=Lodging&amount=5", None).await;
+    let (_, loc) = export_post(&h, "action=mark_unbillable&event_id=101&reason=Troop%20meeting", None).await;
+    assert!(loc.ends_with("notice=marked-unbillable"), "{loc}");
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("Marked unbillable: Troop meeting") && html.contains("Make billable again"), "{html}");
+    assert!(html.contains("Ready (0 invoices)"), "{html}");
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.ends_with("notice=nothing"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty() && surcharge_rows(&h).await.is_empty());
+    // The old campout invoice report skips it too.
+    let (_, _, inv) = admin_get(&h, "/admin/invoices", true).await;
+    assert!(!inv.contains("Fall Campout"), "{inv}");
+    let (_, loc) = export_post(&h, "action=clear_unbillable&event_id=101", None).await;
+    assert!(loc.ends_with("notice=unbillable-cleared"), "{loc}");
+    export_post(&h, "action=generate", None).await;
+    assert_eq!(invoice_rows(&h).await.len(), 2);
+    assert_eq!(surcharge_rows(&h).await.len(), 2);
+    // Invoiced campouts cannot be marked unbillable behind the invoices' back.
+    let (_, loc) = export_post(&h, "action=mark_unbillable&event_id=101", None).await;
+    assert!(loc.ends_with("notice=unbillable-invoiced"), "{loc}");
 }
