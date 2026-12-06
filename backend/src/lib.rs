@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod export;
 pub mod name_match;
+pub mod qbo_csv;
 pub mod ratelimit;
 pub mod stripe;
 pub mod trooptrack;
