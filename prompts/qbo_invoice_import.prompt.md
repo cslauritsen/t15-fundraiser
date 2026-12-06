@@ -198,7 +198,7 @@ only writes product names it has seen in a QBO export.
 
 **Product snapshot.** The treasurer uploads QBO's product list (*Sales > Products & services >
 export*, or the "Product/Service List" report) on `/admin/qbo-products`. Real shape, from
-`samples/Troop 15_Product_Service List.csv` (113 products):
+`samples/Troop 15_Product_Service List.csv` (112 products):
 
 - CSV, UTF-8, CRLF. Rows 1-2 are titles, row 3 is blank, row 4 is the header:
   `Product/Service full name,Type,Memo/Description,Sales price,Purchase price`. Blank rows and
@@ -206,9 +206,9 @@ export*, or the "Product/Service List" report) on `/admin/qbo-products`. Real sh
   with the `csv` crate, never by line. Find the header by its labels; accept the same report
   as `.xlsx` too (share the reader with §5).
 - The key is `Product/Service full name`. Names are short codes or words (`adkdep`, `April`,
-  `August Outing`); no two differ only by case. One contains `:`, which is QBO's
-  category separator in a *full* name, so `:` is legal here. At least one name has leading or
-  trailing space: store names byte for byte, compare trimmed.
+  `August Outing`); no two differ only by case. None in the sample contains `:` or
+  surrounding space, but a product inside a QBO category is shown as `Category:Item`, so `:` is
+  legal here; store names byte for byte and compare trimmed.
 - `Type` is `Service` or `Non-inventory`; `Sales price` is often blank and is informational
   only (the billed amount is always the configured campout rate; show a note when they differ).
 - Same upload rules as §5: 5 MB cap, upsert by exact name, `missing_since` for products that
@@ -308,7 +308,7 @@ and can run in parallel; 4 needs 1 and 2; 5 needs 3 and 4.
 | --- | --- | --- | --- |
 | 0 | Schema migration and typed `db` functions for §8; `qbo_invoices` config block (§3) | — | migration test from the prior version passes; config validation tests pass |
 | 1 | Households (§4): per-user detail fetch in the sync, `/admin/households` membership view, billing-household choice | 0 | a mocked sync produces the expected households; a failed detail fetch keeps old memberships; the billing choice survives a re-sync |
-| 2 | Customer snapshot (§5) and product snapshot (§7a): shared report reader, upload pages, reconciliation summaries | 0 | fixture xlsx and csv parse to the same rows; the product sample parses to 113 products; re-upload marks missing and proposes customer renames |
+| 2 | Customer snapshot (§5) and product snapshot (§7a): shared report reader, upload pages, reconciliation summaries | 0 | fixture xlsx and csv parse to the same rows; the product sample parses to 112 products; re-upload marks missing and proposes customer renames |
 | 3 | CSV writer (§7 "File contents") as a pure function in `export.rs`: typed invoices in, files out | 0 | golden-file test; split and limit tests |
 | 4 | Linking (§6): candidate ranking in `name_match.rs`, link/new/unlink actions, states | 1, 2 | ranking tests over the name patterns in §5; shared-customer and name-collision rules enforced |
 | 5 | Campout products (§7a) and export page (§7): preview, generate, download, void | 3, 4 | end-to-end test: generate marks campouts invoiced, second generate is empty, void restores them; a campout without a product is held back and billed once named |
@@ -330,7 +330,7 @@ or commit messages; `cargo test` and `cargo clippy` clean; don't change the beha
   line; 101 households produce two files; a 1,000-row boundary never splits an invoice;
   existing and new customers never share a file; amounts are positive with two decimals.
 - **Product parser:** multi-line description cells, title rows, timestamp footer, a name with
-  `:` and one with surrounding space kept verbatim.
+  `:` and one with surrounding space kept verbatim (synthetic cases; the sample has neither).
 - **Products:** each line carries its own campout's product; a campout without one is held back
   while the household's other lines export; a later rename doesn't alter stored batches.
 - **Idempotency:** generating twice bills nothing twice; a voided batch's numbers aren't reused.
