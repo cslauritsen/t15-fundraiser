@@ -136,14 +136,15 @@ pub async fn sync(cfg: &TtConfig, req: SyncRequest) -> Result<SyncResult, SyncEr
         let (client, sem, id) = (client.clone(), sem.clone(), u.tt_user_id);
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
-            (id, client.get_user(id).await.map(|v| parse_user_households(&v)))
+            // An unexpected body counts as a failed request, like a transport error.
+            (id, client.get_user(id).await.ok().and_then(|v| parse_user_households(&v)))
         });
     }
     let mut hh = HouseholdData { emails, ..Default::default() };
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((id, Ok(households))) => hh.fetched.push(UserHouseholds { tt_user_id: id, households }),
-            Ok((id, Err(_))) => hh.failed.push(id),
+            Ok((id, Some(households))) => hh.fetched.push(UserHouseholds { tt_user_id: id, households }),
+            Ok((id, None)) => hh.failed.push(id),
             Err(e) => return Err(SyncError::Api(format!("user fetch task failed: {e}"))),
         }
     }
@@ -230,12 +231,26 @@ pub fn parse_user_emails(v: &Value) -> Vec<(i64, Option<String>)> {
 
 /// The households in a `GET /v1/users/{id}` body (`{"user": {"households": [...]}}`). Reads only
 /// the household fields: the rest of the record (money accounts, ranks, badges) is never
-/// looked at. Missing or odd `households` means none; an entry without an id is skipped, and
-/// a repeated id keeps its first entry.
-pub fn parse_user_households(v: &Value) -> Vec<TtHousehold> {
-    let user = v.get("user").filter(|u| u.is_object()).unwrap_or(v);
+/// looked at. `None` means the body is not a user record at all (an error object, HTML, no
+/// `user` object, or `households` that is present but not an array): the caller must treat that
+/// as a failed fetch, never as "no households". A user object whose `households` is missing,
+/// null or empty legitimately has none. An entry without an id is skipped, and a repeated id
+/// keeps its first entry. A body without the `user` wrapper is read as the user itself if it
+/// has a `households` key.
+pub fn parse_user_households(v: &Value) -> Option<Vec<TtHousehold>> {
+    let user = match v.get("user") {
+        Some(u) if u.is_object() => u,
+        Some(_) => return None,
+        None if v.get("households").is_some() => v,
+        None => return None,
+    };
+    let list: &[Value] = match user.get("households") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(a)) => a,
+        Some(_) => return None,
+    };
     let mut out: Vec<TtHousehold> = Vec::new();
-    for h in user.get("households").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
+    for h in list {
         let Some(id) = id_field(h, &["household_id", "id"]) else { continue };
         if out.iter().any(|x| x.tt_household_id == id) {
             continue;
@@ -251,7 +266,7 @@ pub fn parse_user_households(v: &Value) -> Vec<TtHousehold> {
             zip_code: s("zip_code"),
         });
     }
-    out
+    Some(out)
 }
 
 /// "First Middle Last" -> ("First Middle", "Last"); "Last, First" -> ("First", "Last").
@@ -404,18 +419,26 @@ mod tests {
                 "junk"
             ]
         }});
-        let h = parse_user_households(&body);
+        let h = parse_user_households(&body).expect("a user record");
         assert_eq!(h.len(), 2);
         assert_eq!((h[0].tt_household_id, h[0].name.as_str(), h[0].line1.as_str(), h[0].zip_code.as_str()), (10, "Smith Home", "1 Main St", "44100"));
         assert_eq!((h[1].tt_household_id, h[1].line1.as_str(), h[1].zip_code.as_str()), (20, "", ""));
 
-        assert!(parse_user_households(&json!({"user": {"households": []}})).is_empty());
-        assert!(parse_user_households(&json!({"user": {"households": "none"}})).is_empty());
-        assert!(parse_user_households(&json!({"user": {"households": null}})).is_empty());
-        assert!(parse_user_households(&json!({"user": {}})).is_empty());
-        assert!(parse_user_households(&json!("<html>")).is_empty());
+        // A user object with no households is legitimately empty.
+        assert_eq!(parse_user_households(&json!({"user": {"households": []}})), Some(vec![]));
+        assert_eq!(parse_user_households(&json!({"user": {"households": null}})), Some(vec![]));
+        assert_eq!(parse_user_households(&json!({"user": {}})), Some(vec![]));
+        // Anything else is an unexpected shape: a failed fetch, not "no households".
+        assert_eq!(parse_user_households(&json!({"user": {"households": "none"}})), None);
+        assert_eq!(parse_user_households(&json!({"user": {"households": {"household_id": 3}}})), None);
+        assert_eq!(parse_user_households(&json!("<html>")), None);
+        assert_eq!(parse_user_households(&json!({"error": "rate limited"})), None);
+        assert_eq!(parse_user_households(&json!({"user": "x"})), None);
+        assert_eq!(parse_user_households(&json!({"user": null})), None);
+        assert_eq!(parse_user_households(&json!([])), None);
+        assert_eq!(parse_user_households(&json!({})), None);
         // A body without the "user" wrapper is read as the user itself.
-        assert_eq!(parse_user_households(&json!({"households": [{"household_id": 3}]})).len(), 1);
+        assert_eq!(parse_user_households(&json!({"households": [{"household_id": 3}]})).map(|h| h.len()), Some(1));
     }
 
     #[test]

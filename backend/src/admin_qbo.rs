@@ -215,6 +215,16 @@ async fn read_upload(mut mp: Multipart) -> Result<Vec<u8>, (StatusCode, String)>
     }
 }
 
+/// Run a (CPU-heavy, possibly zip-inflating) report parser off the async worker threads.
+async fn parse_off_thread<T: Send + 'static>(
+    bytes: Vec<u8>,
+    parse: fn(&[u8]) -> Result<T, ReportError>,
+) -> Result<T, ReportError> {
+    tokio::task::spawn_blocking(move || parse(&bytes))
+        .await
+        .unwrap_or_else(|_| Err(ReportError("The file could not be processed.".into())))
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -374,7 +384,7 @@ async fn customers_upload(
         }
     };
     let sha = sha256_hex(&bytes);
-    let (rows, stamp) = match qbo_report::parse_customers(&bytes) {
+    let (rows, stamp) = match parse_off_thread(bytes.clone(), qbo_report::parse_customers).await {
         Ok(r) => r,
         Err(e) => {
             // The message can quote a customer name, so it goes to the page, not the log.
@@ -539,7 +549,7 @@ async fn products_upload(
         }
     };
     let sha = sha256_hex(&bytes);
-    let (rows, stamp) = match qbo_report::parse_products(&bytes) {
+    let (rows, stamp) = match parse_off_thread(bytes.clone(), qbo_report::parse_products).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(email, sha256 = sha, bytes = bytes.len(), "QBO product upload rejected: unreadable or invalid");

@@ -46,6 +46,8 @@ base64 = "0.22"
 webauthn-rs-proto = "0.5"
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 calamine = "0.39.0"
+# Already in the tree through calamine; used to look at an .xlsx container before parsing it.
+zip = { version = "9", default-features = false }
 
 [dev-dependencies]
 http-body-util = "0.1"

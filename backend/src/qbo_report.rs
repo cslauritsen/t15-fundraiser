@@ -46,8 +46,30 @@ pub fn read_report(bytes: &[u8], required: &[&str]) -> Result<Report, ReportErro
     parse_grid(grid, required)
 }
 
+/// An .xlsx is a zip: refuse one that declares more than this much unpacked data, or this many
+/// entries, before calamine inflates it (a 5 MB upload can otherwise expand to gigabytes).
+const MAX_XLSX_UNPACKED_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_XLSX_ENTRIES: usize = 200;
+
+fn check_zip_limits(bytes: &[u8]) -> Result<(), ReportError> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| ReportError(format!("Could not read the .xlsx file: {e}")))?;
+    if zip.len() > MAX_XLSX_ENTRIES {
+        return err(format!("The .xlsx file has too many parts ({}; the limit is {MAX_XLSX_ENTRIES}).", zip.len()));
+    }
+    let mut total: u64 = 0;
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i).map_err(|e| ReportError(format!("Could not read the .xlsx file: {e}")))?;
+        total = total.saturating_add(entry.size());
+        if total > MAX_XLSX_UNPACKED_BYTES {
+            return err("The .xlsx file is too large once unpacked (the limit is 50 MB). Export the report again.");
+        }
+    }
+    Ok(())
+}
+
 fn read_xlsx(bytes: &[u8]) -> Result<Vec<Vec<String>>, ReportError> {
     use calamine::{Reader, Xlsx};
+    check_zip_limits(bytes)?;
     let mut wb: Xlsx<_> =
         Xlsx::new(Cursor::new(bytes)).map_err(|e| ReportError(format!("Could not read the .xlsx file: {e}")))?;
     let Some(sheet) = wb.sheet_names().first().cloned() else {
@@ -257,6 +279,38 @@ mod tests {
         }
         s += "\r\n\" Saturday, December 05, 2026 08:46 PM GMT-05:00\",,,,,,\r\n";
         s.into_bytes()
+    }
+
+    #[test]
+    fn xlsx_with_an_inflated_declared_size_or_too_many_entries_is_refused() {
+        // Patch the central directory's uncompressed-size field (offset 24 of each PK\x01\x02 record).
+        let mut bytes = customers_xlsx();
+        assert!(parse_customers(&bytes).is_ok());
+        let mut patched = 0;
+        let mut i = 0;
+        while i + 28 < bytes.len() {
+            if &bytes[i..i + 4] == b"PK\x01\x02" {
+                bytes[i + 24..i + 28].copy_from_slice(&(60u32 * 1024 * 1024).to_le_bytes());
+                patched += 1;
+                i += 46;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(patched > 0);
+        let e = parse_customers(&bytes).unwrap_err();
+        assert!(e.0.contains("too large once unpacked"), "{e}");
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            for n in 0..=MAX_XLSX_ENTRIES {
+                w.start_file(format!("f{n}.xml"), zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let e = parse_customers(&buf.into_inner()).unwrap_err();
+        assert!(e.0.contains("too many parts"), "{e}");
     }
 
     #[test]
