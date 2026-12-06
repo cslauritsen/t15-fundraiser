@@ -28,6 +28,7 @@ use axum::{
 use chrono::{FixedOffset, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub fn routes() -> Router<AppState> {
@@ -75,6 +76,7 @@ impl Reason {
 
 #[derive(Debug, Clone)]
 pub struct ReadyLine {
+    pub active: bool,
     pub tt_user_id: i64,
     pub tt_event_id: i64,
     pub scout_name: String,
@@ -207,6 +209,7 @@ pub fn compute_preview(conn: &Connection, year: &str, rate: Option<i64>) -> rusq
         match classified {
             Ok((hid, customer, kind, product, date)) => {
                 invoices.entry(hid).or_insert_with(|| ReadyInvoice { household_id: hid, customer, kind, lines: Vec::new() }).lines.push(ReadyLine {
+                    active: r.active,
                     tt_user_id: uid,
                     tt_event_id: r.tt_event_id,
                     scout_name,
@@ -222,6 +225,34 @@ pub fn compute_preview(conn: &Connection, year: &str, rate: Option<i64>) -> rusq
     let mut ready: Vec<ReadyInvoice> = invoices.into_values().collect();
     ready.sort_by(|a, b| (a.kind, &a.customer, a.household_id).cmp(&(b.kind, &b.customer, b.household_id)));
     Ok((Preview { ready, held }, rows))
+}
+
+/// SHA-256 (hex) of what the treasurer reviews: for every ready invoice its customer and kind, and
+/// every line's scout, campout, date, product and amount. Invoice numbers are not part of it.
+pub fn preview_hash(ready: &[ReadyInvoice]) -> String {
+    let mut h = Sha256::new();
+    let mut put = |s: &str| {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    };
+    for inv in ready {
+        put("invoice");
+        put(&inv.customer);
+        put(match inv.kind {
+            qbo_csv::CustomerKind::Existing => "existing",
+            qbo_csv::CustomerKind::New => "new",
+        });
+        for l in &inv.lines {
+            put(&l.tt_user_id.to_string());
+            put(&l.tt_event_id.to_string());
+            put(&l.scout_name);
+            put(&l.title);
+            put(&l.date.to_string());
+            put(&l.product);
+            put(&l.amount_cents.to_string());
+        }
+    }
+    hex::encode(h.finalize())
 }
 
 fn to_invoices(ready: &[ReadyInvoice], numbers: &[String]) -> Vec<Invoice> {
@@ -255,10 +286,24 @@ pub enum GenOutcome {
     Nothing,
     /// Refused with a reason shown to the treasurer; nothing was written.
     Refused(String),
+    /// Paid annual fees of the year are not linked to any scout, and the override was not ticked.
+    UnlinkedFees(i64),
+    /// The ready invoices differ from the preview the treasurer saw; nothing was written.
+    PreviewChanged,
     Done { batch_id: i64, invoices: usize, files: usize, lines: usize },
 }
 
+/// What the treasurer's form said when pressing Generate.
+#[derive(Debug, Default)]
+pub struct GenerateForm {
+    /// [`preview_hash`] of the preview that was on screen.
+    pub preview_hash: String,
+    /// "I have checked these families": generate although paid fees are unlinked.
+    pub override_unlinked: bool,
+}
+
 /// Generate one batch for `year` in a single transaction. See the module docs.
+#[allow(clippy::too_many_arguments)]
 pub fn generate(
     conn: &mut Connection,
     year: &str,
@@ -267,6 +312,7 @@ pub fn generate(
     today: NaiveDate,
     by: &str,
     now: &str,
+    form: &GenerateForm,
 ) -> rusqlite::Result<GenOutcome> {
     let tx = conn.transaction()?;
     if db::latest_qbo_customer_upload(&tx)?.is_none() {
@@ -275,7 +321,14 @@ pub fn generate(
     if db::latest_qbo_product_upload(&tx)?.is_none() {
         return Ok(GenOutcome::Refused("There is no QBO product snapshot yet.".into()));
     }
+    let unlinked = db::unlinked_paid_fee_count(&tx, year)?;
+    if unlinked > 0 && !form.override_unlinked {
+        return Ok(GenOutcome::UnlinkedFees(unlinked));
+    }
     let (preview, _) = compute_preview(&tx, year, rate)?;
+    if preview_hash(&preview.ready) != form.preview_hash {
+        return Ok(GenOutcome::PreviewChanged);
+    }
     if preview.ready.is_empty() {
         return Ok(GenOutcome::Nothing);
     }
@@ -546,6 +599,13 @@ fn notice_for(code: &str) -> Option<(bool, String)> {
         "bad-product" => (true, "Choose a product from the list; it must be in the latest product snapshot.".into()),
         "bad-event" => (true, "That campout is not one of this year's billable campouts.".into()),
         "refused" => (true, "Nothing was generated: the snapshots or configuration are not ready (see the notes at the top).".into()),
+        "unlinked-fees" => (
+            true,
+            "Nothing was generated: some paid annual fees are not linked to a scout, so those families may be invoiced again. Link them, or \
+             tick the box to say you have checked these families."
+                .into(),
+        ),
+        "preview-changed" => (true, "Nothing was generated: the preview changed since you loaded it. Review it again and press Generate.".into()),
         "failed" => (true, "Generating failed; nothing was recorded and no invoice numbers were used.".into()),
         _ => return None,
     })
@@ -563,6 +623,7 @@ struct PageData {
     customer_upload: Option<db::StoredUpload>,
     product_upload: Option<db::StoredUpload>,
     batches: Vec<BatchView>,
+    unlinked_fees: i64,
 }
 
 fn load_page(conn: &Connection, year: &str, rate: Option<i64>) -> rusqlite::Result<PageData> {
@@ -575,6 +636,7 @@ fn load_page(conn: &Connection, year: &str, rate: Option<i64>) -> rusqlite::Resu
         customer_upload: db::latest_qbo_customer_upload(conn)?,
         product_upload: db::latest_qbo_product_upload(conn)?,
         batches: list_batches(conn)?,
+        unlinked_fees: db::unlinked_paid_fee_count(conn, year)?,
     })
 }
 
@@ -802,7 +864,7 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
                 };
                 h += &format!(
                     "<tr>{first}<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td></tr>",
-                    esc(&l.scout_name),
+                    format!("{}{}", esc(&l.scout_name), if l.active { "" } else { " <span class=\"dup\">inactive</span>" }),
                     esc(&l.title),
                     l.date,
                     esc(&l.product),
@@ -829,11 +891,27 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
     if !blockers.is_empty() {
         h += &format!("<ul class=\"alert\">{}</ul>", blockers.iter().map(|b| format!("<li>{b}</li>")).collect::<String>());
     }
+    if d.unlinked_fees > 0 {
+        h += &format!(
+            "<p class=\"alert\">{} paid annual fee payment(s) for {} are not linked to a TroopTrack scout yet. Those scouts look unpaid \
+             here and their families would be invoiced again. <a href=\"/admin/scout-matching?year={}\">Link them first</a>.</p>",
+            d.unlinked_fees,
+            esc(year),
+            query_escape(year)
+        );
+    }
     h += &format!(
         "<form method=\"post\" action=\"/admin/qbo-export\"><input type=\"hidden\" name=\"year\" value=\"{}\">\
-         <input type=\"hidden\" name=\"action\" value=\"generate\">\
+         <input type=\"hidden\" name=\"action\" value=\"generate\"><input type=\"hidden\" name=\"preview_hash\" value=\"{}\">{}\
          <button type=\"submit\"{}>Generate invoice files</button> Generating assigns invoice numbers and marks these campouts invoiced.</form>",
         esc(year),
+        preview_hash(&d.preview.ready),
+        if d.unlinked_fees > 0 {
+            "<p><label><input type=\"checkbox\" name=\"override_unlinked\" value=\"1\"> I have checked these families (they have not paid \
+             the annual fee through Stripe)</label></p>"
+        } else {
+            ""
+        },
         if can { "" } else { " disabled" }
     );
 
@@ -859,11 +937,13 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
         h += "<table><tr><th>File</th><th>Kind</th><th>Invoices</th><th>Total</th><th>Invoice numbers</th><th>Products used</th></tr>";
         for f in &b.files {
             h += &format!(
-                "<tr><td><a href=\"/admin/qbo-export/file/{}/{}\">{}</a>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{} to {}</td><td>{}</td></tr>",
-                b.id,
-                f.seq,
-                esc(&f.filename),
-                if b.voided.is_some() { " <strong class=\"alert\">VOIDED</strong>" } else { "" },
+                "<tr><td>{}{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{} to {}</td><td>{}</td></tr>",
+                if b.voided.is_some() {
+                    esc(&f.filename)
+                } else {
+                    format!("<a href=\"/admin/qbo-export/file/{}/{}\">{}</a>", b.id, f.seq, esc(&f.filename))
+                },
+                if b.voided.is_some() { " <strong class=\"alert\">VOIDED (not downloadable)</strong>" } else { "" },
                 if f.kind == "new" { "new customers" } else { "existing customers" },
                 f.invoice_count,
                 money(f.total_cents),
@@ -976,7 +1056,8 @@ async fn export_action(
             };
             let today = (st.now)().with_timezone(&troop_offset(&st)).date_naive();
             let (y, by) = (year.clone(), email.clone());
-            match st.db.call(move |c| generate(c, &y, rate, &cfg, today, &by, &now)).await {
+            let gen_form = GenerateForm { preview_hash: field("preview_hash").to_string(), override_unlinked: field("override_unlinked") == "1" };
+            match st.db.call(move |c| generate(c, &y, rate, &cfg, today, &by, &now, &gen_form)).await {
                 Ok(GenOutcome::Done { batch_id, invoices, files, lines }) => {
                     tracing::info!(email, year, batch_id, invoices, files, lines, "QBO export batch generated");
                     back(&format!("generated:{batch_id}:{invoices}:{files}:{lines}"))
@@ -984,6 +1065,14 @@ async fn export_action(
                 Ok(GenOutcome::Nothing) => {
                     tracing::info!(email, year, "QBO export generated nothing");
                     back("nothing")
+                }
+                Ok(GenOutcome::UnlinkedFees(n)) => {
+                    tracing::warn!(email, year, unlinked = n, "QBO export refused: unlinked paid annual fees");
+                    back("unlinked-fees")
+                }
+                Ok(GenOutcome::PreviewChanged) => {
+                    tracing::warn!(email, year, "QBO export refused: preview changed since it was shown");
+                    back("preview-changed")
                 }
                 Ok(GenOutcome::Refused(why)) => {
                     tracing::warn!(email, year, why, "QBO export refused");
@@ -1027,15 +1116,24 @@ async fn download_file(
         .db
         .call(move |c| {
             c.query_row(
-                "SELECT filename, body FROM qbo_export_files WHERE batch_id = ?1 AND seq = ?2",
+                "SELECT f.filename, f.body, b.voided_at IS NOT NULL FROM qbo_export_files f JOIN qbo_export_batches b ON b.id = f.batch_id
+                 WHERE f.batch_id = ?1 AND f.seq = ?2",
                 params![batch, seq],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
             )
             .optional()
         })
         .await;
     match found {
-        Ok(Some((filename, body))) => {
+        Ok(Some((_, _, true))) => {
+            tracing::warn!(email, batch_id = batch, seq, "QBO export file download refused: batch voided");
+            page(
+                StatusCode::GONE,
+                "This batch was voided, so its file is no longer offered: its campouts are due again and its invoice numbers are retired. \
+                 Importing it into QuickBooks would bill those families twice.",
+            )
+        }
+        Ok(Some((filename, body, false))) => {
             tracing::info!(email, batch_id = batch, seq, "QBO export file downloaded");
             let safe: String = filename.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
             (

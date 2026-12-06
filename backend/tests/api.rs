@@ -3929,7 +3929,22 @@ async fn export_harness() -> Harness {
     h
 }
 
+/// The `preview_hash` the generate form on the page currently carries.
+async fn page_hash(h: &Harness) -> String {
+    let (_, _, html) = admin_get(h, "/admin/qbo-export?year=2026-2027", true).await;
+    let at = html.find("name=\"preview_hash\" value=\"").expect("hash on page") + "name=\"preview_hash\" value=\"".len();
+    html[at..].split('"').next().unwrap().to_string()
+}
+
+/// Posts to the export page. A `generate` form gets the hash the page shows right now, as a
+/// browser would send it, unless the test supplies its own.
 async fn export_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let form = if form.contains("action=generate") && !form.contains("preview_hash=") && origin.is_none() {
+        format!("{form}&preview_hash={}", page_hash(h).await)
+    } else {
+        form.to_string()
+    };
+    let form = form.as_str();
     let mut b = Request::builder()
         .method(Method::POST)
         .uri("/admin/qbo-export")
@@ -4086,12 +4101,14 @@ async fn export_void_makes_campouts_due_again_and_numbers_continue() {
     let (_, loc) = export_post(&h, "action=void&batch_id=77&confirm=yes", None).await;
     assert!(loc.ends_with("notice=void-gone"), "{loc}");
 
-    // Voided batch: file still downloadable and marked.
+    // Voided batch: the file is kept for audit but no longer offered.
     let (s, _, body) = admin_get(&h, "/admin/qbo-export/file/1/1", true).await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(body.contains("C1001"));
+    assert_eq!(s, StatusCode::GONE);
+    assert!(body.contains("was voided") && !body.contains("C1001"), "{body}");
+    assert!(stored_file(&h, 1, 1).await.contains("C1001"));
     let (_, _, html) = admin_get(&h, "/admin/qbo-export", true).await;
     assert!(html.contains("VOIDED"), "{html}");
+    assert!(!html.contains("/admin/qbo-export/file/1/"), "{html}");
 
     // Scout 7 is due again and gets the next number, never C1001/C1002.
     export_post(&h, "action=generate", None).await;
@@ -4214,4 +4231,85 @@ async fn export_posts_check_origin_and_session_and_are_audited_without_names() {
     for name in ["Smith", "Jones", "Robert", "Alex", "Pat"] {
         assert!(!log.contains(name), "{name} in {log}");
     }
+}
+
+async fn insert_unlinked_paid_fee(h: &Harness) {
+    let row = db::AnnualFeeRow {
+        payment_id: "af_unlinked".into(),
+        line_no: 0,
+        status: shared::FeeStatus::Paid,
+        review_reason: None,
+        scouting_year: "2026-2027".into(),
+        scout_first_name: "Alex".into(),
+        scout_last_name: "Jones".into(),
+        amount_cents: 5000,
+        payer_name: "Pat Payer".into(),
+        payer_email: "payer@example.com".into(),
+        stripe_session_id: "cs_unlinked".into(),
+        stripe_payment_intent_id: None,
+        paid_at: "2026-09-01T12:00:00Z".into(),
+    };
+    h.db.call(move |c| db::insert_fee_payment(c, None, &[row], "now")).await.unwrap();
+}
+
+#[tokio::test]
+async fn export_refuses_while_paid_fees_are_unlinked_unless_overridden() {
+    let h = export_harness().await;
+    insert_unlinked_paid_fee(&h).await;
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("not linked to a TroopTrack scout yet") && html.contains("/admin/scout-matching?year=2026-2027"), "{html}");
+    assert!(html.contains("name=\"override_unlinked\""), "{html}");
+    let (_, loc) = export_post(&h, "action=generate", None).await;
+    assert!(loc.ends_with("notice=unlinked-fees"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty());
+    assert_eq!((count(&h, "qbo_export_batches").await, last_number(&h).await), (0, 0));
+    let (_, loc) = export_post(&h, "action=generate&override_unlinked=1", None).await;
+    assert!(loc.contains("notice=generated"), "{loc}");
+    assert_eq!(invoice_rows(&h).await.len(), 2);
+    // With nothing unlinked there is no checkbox.
+    let h = export_harness().await;
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(!html.contains("override_unlinked"), "{html}");
+}
+
+#[tokio::test]
+async fn export_generate_is_bound_to_the_preview_that_was_shown() {
+    let h = export_harness().await;
+    let hash = page_hash(&h).await;
+    assert_eq!(hash, page_hash(&h).await, "stable between loads");
+    // Scout 9's household is relinked after the preview was shown: a third invoice would appear.
+    h.db
+        .call(|c| {
+            db::upsert_qbo_customers(c, &[cust("Smith, Pat (Robert)"), cust("Brown Family")], &up_record(ADMIN))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_ne!(hash, page_hash(&h).await);
+    let (_, loc) = export_post(&h, &format!("action=generate&preview_hash={hash}"), None).await;
+    assert!(loc.ends_with("notice=preview-changed"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty());
+    assert_eq!((count(&h, "qbo_export_batches").await, last_number(&h).await), (0, 0));
+    // A product change between preview and generate is refused too.
+    let hash = page_hash(&h).await;
+    export_post(&h, "action=set_product&event_id=101&product=Cat%3ASpring", None).await;
+    let (_, loc) = export_post(&h, &format!("action=generate&preview_hash={hash}"), None).await;
+    assert!(loc.ends_with("notice=preview-changed"), "{loc}");
+    // A missing hash is refused; the fresh hash is accepted.
+    let (_, loc) = export_post(&h, "action=generate&preview_hash=", None).await;
+    assert!(loc.ends_with("notice=preview-changed"), "{loc}");
+    assert!(invoice_rows(&h).await.is_empty());
+    let fresh = page_hash(&h).await;
+    let (_, loc) = export_post(&h, &format!("action=generate&preview_hash={fresh}"), None).await;
+    assert!(loc.contains("notice=generated"), "{loc}");
+    assert!(invoice_rows(&h).await.iter().all(|r| r.5.as_deref() == Some("Cat:Spring")));
+}
+
+#[tokio::test]
+async fn export_preview_tags_inactive_scouts() {
+    let h = export_harness().await;
+    h.db.call(|c| c.execute("UPDATE tt_users SET active = 0 WHERE tt_user_id = 8", [])).await.unwrap();
+    let (_, _, html) = admin_get(&h, "/admin/qbo-export?year=2026-2027", true).await;
+    assert!(html.contains("Alex Jones <span class=\"dup\">inactive</span>"), "{html}");
+    assert!(!html.contains("Robert Smith <span class=\"dup\">inactive</span>"), "{html}");
 }
