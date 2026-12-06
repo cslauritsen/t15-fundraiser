@@ -9,7 +9,7 @@ use super::ceremony::RegistrationUser;
 use super::store::{self, InvitationStatus, RemovePasskey};
 use super::{AdminSession, session};
 use crate::AppState;
-use crate::admin::{ADMIN_STYLE, foreign_origin, html_escape, local_date};
+use crate::admin::{admin_shell, foreign_origin, html_escape, local_date};
 use axum::{
     Json, Router,
     extract::{Form, Path, Query, State},
@@ -57,9 +57,9 @@ fn server_error(what: &str, e: anyhow::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong. Please try again.").into_response()
 }
 
-/// An auth page: private (`no-store`) and without a referrer, since the URL may carry a notice.
+/// A signed-in account page (with the navigation column): private (`no-store`) and without a referrer, since the URL may carry a notice.
 fn auth_page(title: &str, body: &str) -> Response {
-    let mut resp = Html(format!("<!doctype html><title>{}</title>{ADMIN_STYLE}{body}", html_escape(title))).into_response();
+    let mut resp = Html(admin_shell(title, body)).into_response();
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));

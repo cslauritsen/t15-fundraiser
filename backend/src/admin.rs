@@ -5,7 +5,9 @@
 //! `prompts/passkey_auth.prompt.md`). Handlers here take the `auth::AdminSession` extractor,
 //! which redirects to /admin unless the request carries a live session of an enabled admin.
 //!
-//!   GET /admin           -> the download page when signed in; otherwise the sign-in page.
+//!   GET /admin           -> the overview when signed in (greenery sale and annual fee summaries); otherwise
+//!                           the sign-in page. Signed-in pages share a navigation column (`admin_shell`);
+//!                           GET /admin/nav.js marks the current link.
 //!   POST /admin/logout   -> revokes the session and clears the cookie.
 //!   GET /admin/export.csv -> streams the orders CSV.
 //!   GET /admin/orders    -> orders report: paid and needs-review orders, oldest payment first.
@@ -48,6 +50,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/admin", get(admin_page))
         .route("/admin/logout", post(admin_logout))
+        .route("/admin/nav.js", get(nav_js))
         .route("/admin/export.csv", get(admin_export))
         .route("/admin/orders", get(orders_page))
         .route("/admin/annual-fees", get(annual_fees_page))
@@ -87,8 +90,98 @@ th,td{border:1px solid #d6dbd4;padding:.3rem .6rem;text-align:left;vertical-alig
 td.n{text-align:right}th{background:#eef0ec}.alert{color:#b3261e;font-weight:700}\
 .dup{color:#8a5a00;font-weight:600}a{color:#1f5c3a}</style>";
 
-/// A signed-in page. `no-store` because these pages show names and emails.
+/// Which optional features are configured, so the navigation only offers pages that work.
+#[derive(Clone, Copy)]
+pub(crate) struct NavFlags {
+    trooptrack: bool,
+    annual_fee: bool,
+}
+
+tokio::task_local! {
+    static NAV: NavFlags;
+}
+
+/// Middleware for the admin routes: makes the configured features visible to `admin_shell`
+/// for the duration of the request, without every page having to pass them along.
+pub(crate) async fn nav_scope(State(st): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let flags = NavFlags { trooptrack: st.trooptrack.is_some(), annual_fee: st.catalog.annual_fee.is_some() };
+    NAV.scope(flags, next.run(req)).await
+}
+
+/// The side navigation of every signed-in page: the major areas of the admin, grouped. Without
+/// the scope (or the script, which only marks the current page) everything is offered.
+fn admin_nav() -> String {
+    let f = NAV.try_with(|f| *f).unwrap_or(NavFlags { trooptrack: true, annual_fee: true });
+    let mut h = String::from("<nav class=\"side\" aria-label=\"Admin\"><a class=\"home\" href=\"/admin\">Overview</a>");
+    h += "<h2>Reports</h2><a href=\"/admin/orders\">Greenery orders</a>";
+    if f.annual_fee {
+        h += "<a href=\"/admin/annual-fees\">Annual fees</a>";
+    }
+    h += "<h2>Invoicing</h2>";
+    if f.annual_fee {
+        h += "<a href=\"/admin/invoices\">Campout invoices</a><a href=\"/admin/scout-matching\">Scout matching</a>";
+    }
+    h += "<a href=\"/admin/qbo-export\">QuickBooks export</a>";
+    if f.trooptrack {
+        h += "<a href=\"/admin/households\">Households &amp; customers</a>";
+    }
+    h += "<a href=\"/admin/qbo-customers\">QuickBooks customers</a>\
+          <a href=\"/admin/qbo-products\">QuickBooks products</a>";
+    if f.trooptrack {
+        h += "<h2>TroopTrack</h2><a href=\"/admin/trooptrack\">Sync</a><a href=\"/admin/members\">Members</a>";
+    }
+    h += "<h2>Security</h2><a href=\"/admin/account\">Passkeys &amp; sessions</a>\
+          <a href=\"/admin/users\">Admins</a>\
+          <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\">Log out</button></form></nav>\
+          <script src=\"/admin/nav.js\" defer></script>";
+    h
+}
+
+/// Marks the navigation link for the current page. Cosmetic; the pages work without it.
+const NAV_JS: &str = "document.querySelectorAll('nav.side a').forEach(function(a){\
+if(a.pathname===location.pathname)a.setAttribute('aria-current','page')});";
+
+async fn nav_js() -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        NAV_JS,
+    )
+        .into_response()
+}
+
+const NAV_STYLE: &str = "<style>\
+.shell{display:flex;gap:1.5rem;align-items:flex-start}\
+nav.side{flex:0 0 13rem;position:sticky;top:1rem;display:flex;flex-direction:column;gap:.1rem}\
+nav.side h2{font-size:.75rem;text-transform:uppercase;letter-spacing:.05em;color:#5b665f;margin:1rem 0 .2rem}\
+nav.side a{padding:.25rem .5rem;border-radius:.3rem;text-decoration:none}\
+nav.side a:hover{background:#eef0ec}\
+nav.side a[aria-current]{background:#dfe9e2;font-weight:700}\
+nav.side a.home{font-weight:700}\
+nav.side form{margin-top:1rem}\
+main.content{flex:1;min-width:0}\
+@media(max-width:700px){.shell{flex-direction:column;gap:0}nav.side{position:static;flex:none;width:100%;flex-direction:row;flex-wrap:wrap;gap:.2rem .5rem}\
+nav.side h2{width:100%;margin:.5rem 0 0}}</style>";
+
+/// The HTML of a signed-in admin page: the navigation column beside `body`.
+pub(crate) fn admin_shell(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><title>{}</title>{ADMIN_STYLE}{NAV_STYLE}<div class=\"shell\">{}<main class=\"content\">{body}</main></div>",
+        html_escape(title),
+        admin_nav(),
+    )
+}
+
+/// A signed-in page, with the navigation column. `no-store` because these pages show names and emails.
 pub(crate) fn private_page(title: &str, body: &str) -> Response {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Html(admin_shell(title, body))).into_response()
+}
+
+/// A page without the navigation: sign-in and the passkey step-up prompt, which have no session
+/// (or are asking for one to be confirmed).
+pub(crate) fn plain_page(title: &str, body: &str) -> Response {
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Html(format!("<!doctype html><title>{}</title>{ADMIN_STYLE}{body}", html_escape(title))),
@@ -98,12 +191,20 @@ pub(crate) fn private_page(title: &str, body: &str) -> Response {
 
 async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -> Response {
     if let Some(AdminSession { email, display_name, .. }) = session {
+        let now = (st.now)();
+        let greenery = match st.db.call(|c| db::list_orders_for_export(c)).await {
+            Ok(rows) => greenery_summary_html(&rows, &st.catalog.closes_at, now > st.catalog.closes_at),
+            Err(e) => {
+                tracing::error!("admin: loading greenery summary failed: {e:#}");
+                "<h2>Greenery sale</h2><p class=\"alert\">Could not load the greenery sale summary.</p>".into()
+            }
+        };
         let fees = match &st.catalog.annual_fee {
             None => String::new(),
             Some(cfg) => {
                 let year = cfg.scouting_year.clone();
                 match st.db.call(move |c| db::annual_fee_summary(c, &year)).await {
-                    Ok(summary) => fee_admin_section(cfg, &summary, cfg.is_open((st.now)())),
+                    Ok(summary) => fee_admin_section(cfg, &summary, cfg.is_open(now)),
                     Err(e) => {
                         tracing::error!("admin: loading annual fee summary failed: {e:#}");
                         "<h2>Annual camping fees</h2><p class=\"alert\">Could not load the annual fee summary.</p>".into()
@@ -114,35 +215,65 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
         return private_page(
             "Admin",
             &format!(
-                "<p>Signed in as {} ({}).</p>\
-                 <p><a href=\"/admin/account\">Passkeys &amp; sessions</a> | <a href=\"/admin/users\">Admins</a></p>\
-                 <p><a href=\"/admin/orders\">View orders report</a></p>\
-                 <p>QuickBooks: <a href=\"/admin/qbo-customers\">customers</a> | <a href=\"/admin/qbo-products\">products</a> | <a href=\"/admin/qbo-export\">invoice export</a></p>\
-                 <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>\
-                 {fees}\
-                 {tt}\
-                 {matching}\
-                 <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\">Log out</button></form>",
+                "<h1>Overview</h1><p>Signed in as {} ({}).</p>{greenery}{fees}",
                 html_escape(&email),
                 html_escape(&display_name),
-                tt = if st.trooptrack.is_some() {
-                    "<h2>TroopTrack</h2><p><a href=\"/admin/trooptrack\">Sync campout attendance from TroopTrack</a></p>\
-                     <p><a href=\"/admin/members\">Members (active or inactive)</a></p>\
-                     <p><a href=\"/admin/households\">Households (who is billed together)</a></p>"
-                } else {
-                    ""
-                },
-                matching = if st.catalog.annual_fee.is_some() {
-                    "<p><a href=\"/admin/scout-matching\">Match annual fee payments to TroopTrack scouts</a></p>\
-                     <p><a href=\"/admin/invoices\">Campout invoices for scouts who didn't pay the annual fee</a></p>"
-                } else {
-                    ""
-                },
             ),
         );
     }
 
     auth::sign_in::sign_in_page()
+}
+
+/// The "Greenery sale" section of `/admin`: paid orders, money collected, orders needing review,
+/// and what has sold, item by item.
+fn greenery_summary_html(rows: &[db::OrderRow], closes_at: &DateTime<FixedOffset>, closed: bool) -> String {
+    let paid: Vec<&db::OrderRow> = rows.iter().filter(|o| o.status == shared::OrderStatus::Paid).collect();
+    let review = rows.iter().filter(|o| o.status == shared::OrderStatus::NeedsReview).count();
+    let review = if review > 0 { format!("<span class=\"alert\">{review}</span>") } else { "0".to_string() };
+    let when = shared::format_local_datetime(&closes_at.to_rfc3339()).unwrap_or_else(|| closes_at.to_rfc3339());
+    let state = if closed { "closed" } else { "open" };
+
+    // Item totals over paid orders, in the order items first appear (the catalog's order is not
+    // known here, and an item removed from the catalog may still have sold).
+    let mut items: Vec<(String, String, u64, i64)> = Vec::new();
+    for l in paid.iter().flat_map(|o| o.lines.iter()) {
+        let revenue = l.unit_price_cents * i64::from(l.qty);
+        match items.iter_mut().find(|i| i.0 == l.item_id) {
+            Some(i) => {
+                i.2 += u64::from(l.qty);
+                i.3 += revenue;
+            }
+            None => items.push((l.item_id.clone(), l.name.clone(), u64::from(l.qty), revenue)),
+        }
+    }
+
+    let mut h = format!(
+        "<h2>Greenery sale</h2>\
+         <table>\
+         <tr><th>Orders paid</th><td class=\"n\">{}</td></tr>\
+         <tr><th>Total collected (before Stripe fees)</th><td class=\"n\">{}</td></tr>\
+         <tr><th>Needs review</th><td class=\"n\">{review}</td></tr>\
+         </table>\
+         <p>Orders close {} — currently <strong>{state}</strong>.</p>",
+        paid.len(),
+        shared::format_cents(paid.iter().map(|o| o.total_cents).sum()),
+        html_escape(&when),
+    );
+    if !items.is_empty() {
+        h += "<table><tr><th>Item</th><th>Sold</th><th>Sales</th></tr>";
+        for (_, name, qty, revenue) in &items {
+            h += &format!(
+                "<tr><td>{}</td><td class=\"n\">{qty}</td><td class=\"n\">{}</td></tr>",
+                html_escape(name),
+                shared::format_cents(*revenue),
+            );
+        }
+        h += "</table>";
+    }
+    h += "<p><a href=\"/admin/orders\">View orders report</a></p>\
+          <p><a href=\"/admin/export.csv\">Download orders CSV</a></p>";
+    h
 }
 
 /// Revokes the session behind the cookie (if there is one) and clears the cookie. POST only, so

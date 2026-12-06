@@ -1356,6 +1356,71 @@ async fn admin_order_report_shows_summary_review_table_and_orders_by_date_paid()
 }
 
 #[tokio::test]
+async fn admin_landing_page_summarises_the_greenery_sale_and_the_annual_fees() {
+    let h = harness();
+    pay_order_at(&h, wreaths(2), "2026-10-01T08:00:00Z", "2026-10-03T12:00:00Z", 7000).await;
+    pay_order_at(&h, json!([{"item_id": "box", "qty": 1}]), "2026-10-02T08:00:00Z", "2026-10-02T12:00:00Z", 5500).await;
+    pay_order_at(&h, wreaths(1), "2026-10-02T09:00:00Z", "2026-10-04T12:00:00Z", 1).await; // needs review
+    pay_fee(&h, &[("Bobby", "Smith")], None).await;
+
+    let (s, headers, html) = admin_get(&h, "/admin", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("<h1>Overview</h1>") && html.contains("Greenery sale"), "{html}");
+    assert!(html.contains("<th>Orders paid</th><td class=\"n\">2</td>"), "{html}");
+    assert!(html.contains("<td class=\"n\">$125.00</td>"), "{html}");
+    assert!(html.contains("<th>Needs review</th><td class=\"n\"><span class=\"alert\">1</span></td>"), "{html}");
+    // Item by item, paid orders only: two wreaths ($70.00) and one box ($55.00).
+    assert!(html.contains("<td>Wreath</td><td class=\"n\">2</td><td class=\"n\">$70.00</td>"), "{html}");
+    assert!(html.contains("<td>Boxed Wreath</td><td class=\"n\">1</td><td class=\"n\">$55.00</td>"), "{html}");
+    assert!(html.contains("Orders close") && html.contains("currently <strong>"), "{html}");
+    // The annual fee summary sits below the greenery one.
+    assert!(html.find("Greenery sale").unwrap() < html.find("Annual camping fees").unwrap(), "{html}");
+    assert!(html.contains("href=\"/admin/orders\">View orders report"), "{html}");
+}
+
+#[tokio::test]
+async fn signed_in_pages_have_the_navigation_and_sign_in_does_not() {
+    let h = harness();
+    for path in ["/admin", "/admin/orders", "/admin/annual-fees", "/admin/account", "/admin/users", "/admin/qbo-export"] {
+        let (s, _, html) = admin_get(&h, path, true).await;
+        assert_eq!(s, StatusCode::OK, "{path}");
+        assert!(html.contains("<nav class=\"side\""), "{path}: {html}");
+        for want in ["Reports", "Invoicing", "Security", "href=\"/admin/orders\"", "href=\"/admin/account\"", "action=\"/admin/logout\""] {
+            assert!(html.contains(want), "{path} lacks {want}: {html}");
+        }
+    }
+    // Signed out there is nothing to navigate to.
+    let (_, _, html) = admin_get(&h, "/admin", false).await;
+    assert!(!html.contains("<nav") && !html.contains("/admin/logout"), "{html}");
+    // The script that marks the current page is a file, not inline.
+    let (s, headers, js) = admin_get(&h, "/admin/nav.js", false).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(headers.get("content-type").unwrap().to_str().unwrap().starts_with("text/javascript"));
+    assert!(js.contains("aria-current"), "{js}");
+}
+
+#[tokio::test]
+async fn navigation_leaves_out_features_that_are_not_configured() {
+    // The default test harness has the annual fee but no TroopTrack.
+    let h = harness();
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(html.contains("href=\"/admin/annual-fees\"") && html.contains("href=\"/admin/invoices\""), "{html}");
+    assert!(!html.contains("<h2>TroopTrack</h2>") && !html.contains("href=\"/admin/members\""), "{html}");
+    assert!(!html.contains("href=\"/admin/households\""), "{html}");
+
+    let h = harness_with(CATALOG.split("annual_fee:").next().unwrap());
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(!html.contains("href=\"/admin/annual-fees\"") && !html.contains("href=\"/admin/invoices\""), "{html}");
+    assert!(html.contains("href=\"/admin/orders\""), "{html}");
+
+    let h = tt_harness().await;
+    let (_, _, html) = admin_get(&h, "/admin", true).await;
+    assert!(html.contains("<h2>TroopTrack</h2>") && html.contains("href=\"/admin/members\""), "{html}");
+    assert!(html.contains("href=\"/admin/households\""), "{html}");
+}
+
+#[tokio::test]
 async fn admin_order_report_with_no_orders_says_so() {
     let h = harness();
     let (s, _, html) = admin_get(&h, "/admin/orders", true).await;
@@ -1525,7 +1590,7 @@ async fn trooptrack_page_without_partner_token_says_sync_is_off() {
     let (s, _, html) = admin_get(&h, "/admin/trooptrack", true).await;
     assert_eq!(s, StatusCode::OK);
     assert!(html.contains("TroopTrack sync is off"), "{html}");
-    assert!(!html.contains("<form"), "{html}");
+    assert!(!html.contains("action=\"/admin/trooptrack\""), "no sync form: {html}");
     let (_, _, admin) = admin_get(&h, "/admin", true).await;
     assert!(!admin.contains("/admin/trooptrack"), "{admin}");
 }
