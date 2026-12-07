@@ -43,6 +43,8 @@ uuid = { version = "1", features = ["v4"] }
 time = "0.3.55"
 url = "2"
 base64 = "0.22"
+# Encrypts stored TroopTrack user tokens (tt_token.rs).
+chacha20poly1305 = "0.10"
 webauthn-rs-proto = "0.5"
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 calamine = "0.39.0"

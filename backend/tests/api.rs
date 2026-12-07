@@ -20,7 +20,7 @@ use t15_fundraiser::{
     ratelimit::RateLimiter,
     router,
     stripe::{CreatedSession, PaymentProvider, SessionInfo, SessionRequest, sign},
-    trooptrack,
+    trooptrack, tt_token,
 };
 use tower::ServiceExt;
 
@@ -321,7 +321,11 @@ fn harness_full(catalog: &str, trooptrack: Option<trooptrack::TtConfig>) -> Harn
         ceremony: Arc::new(Ceremony::new("https://fundraiser.test").unwrap()),
         invite_ttl: chrono::Duration::hours(72),
         auth_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
-        trooptrack: trooptrack.map(Arc::new),
+        trooptrack: trooptrack.map(|mut t| {
+            // Retries without Retry-After shouldn't slow the tests down.
+            t.retry.base_delay = Duration::from_millis(5);
+            Arc::new(t)
+        }),
     };
     let admin_token = store::new_token();
     let (hash, now) = (store::hash_token(&admin_token), (state.now)());
@@ -1461,18 +1465,37 @@ fn default_tt_details() -> TtDetails {
     ))
 }
 
-async fn fake_trooptrack(details: TtDetails) -> String {
-    use axum::{Json, http::HeaderMap, routing::{get, post}};
-    fn authed(h: &HeaderMap) -> bool {
-        h.get("x-partner-token").is_some_and(|v| v == "partner") && h.get("x-user-token").is_some_and(|v| v == "tok")
-    }
+/// Misbehaviour the fake TroopTrack can be told to show, and what it saw.
+#[derive(Default)]
+struct TtFaults {
+    /// Answer this many `GET /v1/users` with 429 before answering normally.
+    users_429: std::sync::atomic::AtomicU32,
+    /// The `Retry-After` on those 429s (none when empty).
+    retry_after: Mutex<String>,
+    /// Refuse the user token, as when it has expired.
+    token_revoked: std::sync::atomic::AtomicBool,
+    /// Successful `POST /v1/tokens`.
+    sign_ins: std::sync::atomic::AtomicU32,
+}
+
+async fn fake_trooptrack(details: TtDetails, faults: Arc<TtFaults>) -> String {
+    use axum::{Json, http::HeaderMap, response::IntoResponse, routing::{get, post}};
+    let f = faults.clone();
+    let authed = move |h: &HeaderMap| {
+        h.get("x-partner-token").is_some_and(|v| v == "partner")
+            && h.get("x-user-token").is_some_and(|v| v == "tok")
+            && !f.token_revoked.load(Ordering::SeqCst)
+    };
+    let (a1, a2, a3, a4) = (authed.clone(), authed.clone(), authed.clone(), authed);
+    let (f_tokens, f_users) = (faults.clone(), faults);
     let app = Router::new()
         .route(
             "/v1/tokens",
-            post(|h: HeaderMap| async move {
+            post(move |h: HeaderMap| async move {
                 let ok = h.get("x-username").is_some_and(|v| v == "treasurer")
                     && h.get("x-user-password").is_some_and(|v| v == "pw");
                 if ok {
+                    f_tokens.sign_ins.fetch_add(1, Ordering::SeqCst);
                     (StatusCode::OK, Json(json!({"users": [{"token": "tok", "user_id": 1}]})))
                 } else {
                     (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad login"})))
@@ -1481,23 +1504,32 @@ async fn fake_trooptrack(details: TtDetails) -> String {
         )
         .route(
             "/v1/users",
-            get(|h: HeaderMap| async move {
-                if !authed(&h) {
-                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+            get(move |h: HeaderMap| async move {
+                if !a1(&h) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
+                }
+                if f_users.users_429.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    let ra = f_users.retry_after.lock().unwrap().clone();
+                    let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "slow down"}))).into_response();
+                    if !ra.is_empty() {
+                        resp.headers_mut().insert("retry-after", ra.parse().unwrap());
+                    }
+                    return resp;
                 }
                 (StatusCode::OK, Json(json!({"users": [
                     {"user_id": 7, "first_name": "Alex", "last_name": "Smith", "scout": true},
                     {"user_id": 8, "first_name": "Pat", "last_name": "Smith", "scout": false, "email": " pat@example.com "},
                     {"user_id": 9, "first_name": "Sam", "last_name": "Doe", "email": ""}
-                ]})))
+                ]}))).into_response()
             }),
         )
         .route(
             "/v1/users/{id}",
             get(move |h: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>| {
                 let details = details.clone();
+                let a2 = a2.clone();
                 async move {
-                    if !authed(&h) {
+                    if !a2(&h) {
                         return (StatusCode::UNAUTHORIZED, Json(json!({})));
                     }
                     match details.lock().unwrap().get(&id) {
@@ -1509,8 +1541,8 @@ async fn fake_trooptrack(details: TtDetails) -> String {
         )
         .route(
             "/v1/events",
-            get(|h: HeaderMap| async move {
-                if !authed(&h) {
+            get(move |h: HeaderMap| async move {
+                if !a3(&h) {
                     return (StatusCode::UNAUTHORIZED, Json(json!({})));
                 }
                 (StatusCode::OK, Json(json!({"events": [
@@ -1521,8 +1553,11 @@ async fn fake_trooptrack(details: TtDetails) -> String {
         )
         .route(
             "/v1/events/{id}",
-            get(|h: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>| async move {
-                if !authed(&h) || id != 101 {
+            get(move |h: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>| async move {
+                if !a4(&h) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                if id != 101 {
                     return (StatusCode::NOT_FOUND, Json(json!({})));
                 }
                 (StatusCode::OK, Json(json!({
@@ -1547,15 +1582,21 @@ async fn tt_harness() -> Harness {
 }
 
 async fn tt_harness_with(details: TtDetails) -> Harness {
-    let base_url = fake_trooptrack(details).await;
-    harness_full(CATALOG, Some(trooptrack::TtConfig { base_url, partner_token: "partner".into() }))
+    tt_harness_faults(details, Arc::default()).await
 }
 
-/// POST the sync form as a signed-in admin.
-async fn tt_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+async fn tt_harness_faults(details: TtDetails, faults: Arc<TtFaults>) -> Harness {
+    let base_url = fake_trooptrack(details, faults).await;
+    let cipher = tt_token::TokenCipher::new(&[9; 32]);
+    let cfg = trooptrack::TtConfig::new(base_url, "partner".into(), cipher, chrono::Duration::minutes(50));
+    harness_full(CATALOG, Some(cfg))
+}
+
+/// POST a form to `uri` as the signed-in admin, without following a redirect.
+async fn tt_post_raw(h: &Harness, uri: &str, form: &str, origin: Option<&str>) -> (StatusCode, Option<String>, String) {
     let mut b = Request::builder()
         .method(Method::POST)
-        .uri("/admin/trooptrack")
+        .uri(uri)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("cookie", admin_cookie(h));
     if let Some(o) = origin {
@@ -1563,8 +1604,31 @@ async fn tt_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, 
     }
     let resp = h.app.clone().oneshot(b.body(Body::from(form.to_string())).unwrap()).await.unwrap();
     let status = resp.status();
+    let location = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string());
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8(bytes.to_vec()).unwrap())
+    (status, location, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// The sync page once no sync is running (it stops sending `Refresh`).
+async fn tt_page_when_done(h: &Harness) -> String {
+    for _ in 0..500 {
+        let (_, headers, html) = admin_get(h, "/admin/trooptrack", true).await;
+        if !headers.contains_key("refresh") {
+            return html;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the sync didn't finish");
+}
+
+/// POST the sync form as a signed-in admin. A started sync redirects to the sync page; this
+/// waits for the sync to end and returns that page, as if the browser had followed along.
+async fn tt_post(h: &Harness, form: &str, origin: Option<&str>) -> (StatusCode, String) {
+    let (status, location, html) = tt_post_raw(h, "/admin/trooptrack", form, origin).await;
+    if status == StatusCode::SEE_OTHER && location.as_deref() == Some("/admin/trooptrack") {
+        return (StatusCode::OK, tt_page_when_done(h).await);
+    }
+    (status, html)
 }
 
 const TT_FORM: &str = "username=treasurer&password=pw&start_on=2026-08-01&end_on=2027-07-31&event_types=Campout";
@@ -1622,8 +1686,8 @@ async fn trooptrack_sync_stores_campout_attendance() {
     assert!(!html.contains("No one is marked as attending"), "{html}");
     assert!(html.contains("No campout rate set"), "{html}");
     assert!(html.contains("by admin@example.com"), "{html}");
-    // The form keeps the username but never echoes the password.
-    assert!(html.contains("value=\"treasurer\""), "{html}");
+    // The page names the TroopTrack user but never echoes the password.
+    assert!(html.contains("as <strong>treasurer</strong>"), "{html}");
     assert!(!html.contains("value=\"pw\""), "{html}");
 
     let events = h.db.call(|c| db::list_tt_events(c)).await.unwrap();
@@ -1665,6 +1729,129 @@ async fn trooptrack_sync_refuses_a_foreign_origin() {
     assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_none());
 }
 
+/// The sync form without credentials, for an admin with a stored sign-in.
+const TT_FORM_NO_PASSWORD: &str = "start_on=2026-08-01&end_on=2027-07-31&event_types=Campout";
+
+#[tokio::test]
+async fn trooptrack_sign_in_is_kept_for_the_next_sync() {
+    let faults = Arc::new(TtFaults::default());
+    let h = tt_harness_faults(default_tt_details(), faults.clone()).await;
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert!(html.contains("<strong>Synced.</strong>"), "{html}");
+    // 12:00 UTC + 50 minutes, shown in the annual fee's -05:00.
+    assert!(html.contains("Signed in to TroopTrack as <strong>treasurer</strong> until 7:50 AM."), "{html}");
+    assert!(!html.contains("name=\"password\""), "no password field while signed in: {html}");
+    assert!(html.contains("action=\"/admin/trooptrack/forget\""), "{html}");
+
+    // Ten minutes later, sync again without the password.
+    h.clock.fetch_add(10 * 60, Ordering::SeqCst);
+    let (_, html) = tt_post(&h, TT_FORM_NO_PASSWORD, None).await;
+    assert!(html.contains("<strong>Synced.</strong>"), "{html}");
+    assert_eq!(faults.sign_ins.load(Ordering::SeqCst), 1, "signed in once");
+
+    // Past the TTL the token is gone and the password is needed again.
+    h.clock.fetch_add(41 * 60, Ordering::SeqCst);
+    let (_, html) = tt_post(&h, TT_FORM_NO_PASSWORD, None).await;
+    assert!(html.contains("Enter your TroopTrack username and password"), "{html}");
+    assert!(html.contains("name=\"password\""), "{html}");
+    let rows: i64 = h.db.call(|c| c.query_row("SELECT COUNT(*) FROM tt_tokens", [], |r| r.get(0))).await.unwrap();
+    assert_eq!(rows, 0, "the expired token was deleted");
+}
+
+#[tokio::test]
+async fn trooptrack_sync_without_a_stored_sign_in_asks_for_the_password() {
+    let h = tt_harness().await;
+    let (_, html) = tt_post(&h, TT_FORM_NO_PASSWORD, None).await;
+    assert!(html.contains("Enter your TroopTrack username and password"), "{html}");
+    assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn trooptrack_token_refused_by_trooptrack_is_forgotten() {
+    let faults = Arc::new(TtFaults::default());
+    let h = tt_harness_faults(default_tt_details(), faults.clone()).await;
+    tt_post(&h, TT_FORM, None).await;
+    faults.token_revoked.store(true, Ordering::SeqCst);
+    let (_, html) = tt_post(&h, TT_FORM_NO_PASSWORD, None).await;
+    assert!(html.contains("TroopTrack no longer accepts your sign-in"), "{html}");
+    assert!(html.contains("name=\"password\""), "{html}");
+}
+
+#[tokio::test]
+async fn trooptrack_sign_out_forgets_the_token() {
+    let h = tt_harness().await;
+    tt_post(&h, TT_FORM, None).await;
+    let (s, _, _) = tt_post_raw(&h, "/admin/trooptrack/forget", "", Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, location, _) = tt_post_raw(&h, "/admin/trooptrack/forget", "", None).await;
+    assert_eq!((s, location.as_deref()), (StatusCode::SEE_OTHER, Some("/admin/trooptrack")));
+    let (_, _, html) = admin_get(&h, "/admin/trooptrack", true).await;
+    assert!(html.contains("name=\"password\""), "{html}");
+}
+
+#[tokio::test]
+async fn admin_logout_also_forgets_the_trooptrack_token() {
+    let h = tt_harness().await;
+    tt_post(&h, TT_FORM, None).await;
+    let (s, _, _) = tt_post_raw(&h, "/admin/logout", "", None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let rows: i64 = h.db.call(|c| c.query_row("SELECT COUNT(*) FROM tt_tokens", [], |r| r.get(0))).await.unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn trooptrack_sync_waits_out_a_rate_limit_and_shows_it() {
+    let faults = Arc::new(TtFaults::default());
+    faults.users_429.store(2, Ordering::SeqCst);
+    *faults.retry_after.lock().unwrap() = "1".into();
+    let h = tt_harness_faults(default_tt_details(), faults.clone()).await;
+
+    let (s, location, _) = tt_post_raw(&h, "/admin/trooptrack", TT_FORM, None).await;
+    assert_eq!((s, location.as_deref()), (StatusCode::SEE_OTHER, Some("/admin/trooptrack")));
+
+    // While it waits, the page says so, reloads itself and won't start a second sync.
+    let mut seen = String::new();
+    for _ in 0..50 {
+        let (_, headers, html) = admin_get(&h, "/admin/trooptrack", true).await;
+        assert_eq!(headers.get("refresh").unwrap(), "3");
+        if html.contains("TroopTrack asked us to slow down") {
+            seen = html;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen.contains("<strong>Sync running</strong>, started by admin@example.com"), "{seen}");
+    assert!(seen.contains("disabled>Sync running…</button>"), "{seen}");
+    let (_, again) = tt_post(&h, TT_FORM_NO_PASSWORD, None).await;
+    assert!(again.contains("A sync is already running"), "{again}");
+
+    let html = tt_page_when_done(&h).await;
+    assert!(html.contains("<strong>Synced.</strong> 3 members (1 youth), 1 events, 2 attendees."), "{html}");
+    assert_eq!(faults.users_429.load(Ordering::SeqCst), 0, "both 429s were answered");
+}
+
+#[tokio::test]
+async fn trooptrack_sync_retries_a_429_without_retry_after() {
+    let faults = Arc::new(TtFaults::default());
+    faults.users_429.store(3, Ordering::SeqCst);
+    let h = tt_harness_faults(default_tt_details(), faults).await;
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert!(html.contains("<strong>Synced.</strong>"), "{html}");
+}
+
+#[tokio::test]
+async fn trooptrack_sync_gives_up_when_asked_to_wait_too_long() {
+    let faults = Arc::new(TtFaults::default());
+    faults.users_429.store(1, Ordering::SeqCst);
+    *faults.retry_after.lock().unwrap() = "3600".into();
+    let h = tt_harness_faults(default_tt_details(), faults).await;
+    let (_, html) = tt_post(&h, TT_FORM, None).await;
+    assert!(html.contains("TroopTrack is limiting requests and asked us to wait 60 minutes"), "{html}");
+    assert!(h.db.call(|c| db::last_tt_sync(c)).await.unwrap().is_none());
+    // The sign-in is kept, so trying later needs no password.
+    assert!(html.contains("Signed in to TroopTrack as"), "{html}");
+}
+
 // ---- Households -----------------------------------------------------------------------------
 
 /// POST the households form as a signed-in admin; returns status and Location.
@@ -1696,7 +1883,7 @@ async fn households_sync_stores_households_emails_and_reports_them() {
     let (_, html) = tt_post(&h, TT_FORM, None).await;
     assert!(html.contains("<p>2 households (<a href=\"/admin/households\">view</a>).</p>"), "{html}");
     assert!(!html.contains("details couldn't be fetched"), "{html}");
-    assert!(html.contains("takes longer"), "{html}");
+    assert!(html.contains("takes a few minutes"), "{html}");
 
     assert_eq!(household_ids(&h, 7).await, [10, 20]);
     assert_eq!(household_ids(&h, 8).await, [10]);

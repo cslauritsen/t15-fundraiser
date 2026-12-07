@@ -217,10 +217,25 @@ the database (`tt_users`, `tt_events`, `tt_attendance`). Later, this will feed t
 who camped without paying the annual fee. Set `TT_PARTNER_TOKEN` (and `TT_BASE_URL` if it isn't
 Troop 15's) to turn it on; without the token the page says the sync is off.
 
-TroopTrack user tokens last about an hour, so there's no background job. The person running it
-types their TroopTrack username and password into the form each time. That one request signs in,
-fetches everything and saves it, and neither the password nor the token is stored or logged. The
-date range defaults to the configured scouting year (August 1 to July 31). The event-type filter
+Nothing syncs on a schedule: an admin starts each sync. The first time, they type their
+TroopTrack username and password; the app signs in, and the password is used only for that and
+never stored or logged. The user token TroopTrack hands back is stored in `tt_tokens`, encrypted
+(XChaCha20-Poly1305) with `TT_TOKEN_KEY`, for `TT_TOKEN_TTL_MINUTES` (default 50; TroopTrack's
+tokens last about an hour), so the same admin can sync again, or retry a sync, without the
+password. Each admin has their own; "Sign out of TroopTrack" on the page, or logging out of
+/admin, deletes it. Expired tokens are deleted whenever the table is next used, and a token
+TroopTrack refuses is deleted at once. `TT_TOKEN_KEY` is 32 random bytes in base64
+(`openssl rand -base64 32`) and is required at startup whenever `TT_PARTNER_TOKEN` is set.
+Changing it just means everyone signs in to TroopTrack again.
+
+The sync runs in the background, one at a time; the page reloads itself every few seconds to show
+its progress and then how it ended. A sync makes one request per event and one per member, four at
+a time. Requests TroopTrack turns away for now (429, or 502/503/504 on a GET) are tried up to
+five times in all, waiting as long as `Retry-After` asks (up to 5 minutes per wait) or backing off from
+one second; if TroopTrack asks for a longer wait, or the sync passes 30 minutes, it stops and says
+so. The job's state is in memory only, so a restart forgets a running sync (run it again).
+
+The date range defaults to the configured scouting year (August 1 to July 31). The event-type filter
 (default `Campout`) matches TroopTrack's event type case-insensitively, and after a sync the page
 lists every type it found in the range so the filter can be adjusted. Re-syncing replaces the
 attendance of the events it fetched.

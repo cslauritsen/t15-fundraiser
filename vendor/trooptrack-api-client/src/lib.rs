@@ -1,7 +1,9 @@
 pub mod models;
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
@@ -18,6 +20,9 @@ pub struct ApiClientConfig {
     pub partner_token: String,
     pub user_token: Option<String>,
     pub timeout: Duration,
+    pub retry: RetryPolicy,
+    /// Called before each wait between tries, e.g. to show that a request is being retried.
+    pub on_retry: Option<RetryHook>,
 }
 
 impl ApiClientConfig {
@@ -27,7 +32,77 @@ impl ApiClientConfig {
             partner_token: partner_token.into(),
             user_token: None,
             timeout: Duration::from_secs(30),
+            retry: RetryPolicy::default(),
+            on_retry: None,
         }
+    }
+}
+
+/// When a request that failed for now is tried again.
+///
+/// A 429 is retried for any method, because the server did not act on the request. A 502, 503
+/// or 504, a connection failure or a timeout is retried only for GET, HEAD, PUT, DELETE and
+/// OPTIONS, because a POST may already have taken effect.
+///
+/// The wait is the response's `Retry-After` (seconds or an HTTP date) when it has one;
+/// otherwise `base_delay`, doubled after each try, with random jitter, at most `max_delay`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Tries per request, the first one included; 1 turns retrying off.
+    pub max_attempts: u32,
+    pub base_delay: Duration,
+    /// The longest single wait. A `Retry-After` longer than this is not waited out: the request
+    /// fails with [`ApiError::RetryAfterTooLong`].
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self { max_attempts: 4, base_delay: Duration::from_secs(1), max_delay: Duration::from_secs(30) }
+    }
+}
+
+impl RetryPolicy {
+    /// Every request is tried once.
+    pub fn none() -> Self {
+        Self { max_attempts: 1, ..Self::default() }
+    }
+
+    /// The wait after failed try `attempt` (counted from 1) when the server didn't say;
+    /// `jitter` is from 0 to 1 and scales the wait to between half and all of it.
+    fn backoff(&self, attempt: u32, jitter: f64) -> Duration {
+        let doubled = self.base_delay.saturating_mul(1u32 << attempt.saturating_sub(1).min(16));
+        doubled.min(self.max_delay).mul_f64(0.5 + 0.5 * jitter.clamp(0.0, 1.0))
+    }
+}
+
+/// A wait about to happen before a request is tried again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryNotice {
+    pub method: Method,
+    pub path: String,
+    /// The try that failed, counted from 1.
+    pub attempt: u32,
+    /// The status that was returned; `None` for a connection failure or timeout.
+    pub status: Option<StatusCode>,
+    pub wait: Duration,
+    /// Whether the wait came from the response's `Retry-After`.
+    pub from_retry_after: bool,
+}
+
+/// A callback for [`RetryNotice`]s.
+#[derive(Clone)]
+pub struct RetryHook(pub Arc<dyn Fn(&RetryNotice) + Send + Sync>);
+
+impl RetryHook {
+    pub fn new(f: impl Fn(&RetryNotice) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+impl fmt::Debug for RetryHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RetryHook")
     }
 }
 
@@ -39,6 +114,8 @@ pub enum ApiError {
     Http(#[from] reqwest::Error),
     #[error("api returned status {status}: {body}")]
     HttpStatus { status: StatusCode, body: String },
+    #[error("api returned status {status} and asked to wait {retry_after:?}, longer than the retry policy allows")]
+    RetryAfterTooLong { status: StatusCode, retry_after: Duration },
     #[error("missing required user token for this endpoint")]
     MissingUserToken,
     #[error("invalid api response: {0}")]
@@ -51,6 +128,8 @@ pub struct ApiClient {
     base_url: String,
     partner_token: String,
     user_token: Option<String>,
+    retry: RetryPolicy,
+    on_retry: Option<RetryHook>,
 }
 
 impl ApiClient {
@@ -65,6 +144,8 @@ impl ApiClient {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             partner_token: config.partner_token,
             user_token: config.user_token,
+            retry: config.retry,
+            on_retry: config.on_retry,
         })
     }
 
@@ -411,6 +492,66 @@ impl ApiClient {
             return Err(ApiError::MissingUserToken);
         }
 
+        let idempotent = matches!(
+            method,
+            Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS
+        );
+        let mut attempt = 1;
+        loop {
+            let last = attempt >= self.retry.max_attempts;
+            let req = self.build_request(method.clone(), path, query, form, extra_headers.as_ref());
+
+            let response = match req.send().await {
+                Ok(response) => response,
+                Err(err) if !last && idempotent && (err.is_connect() || err.is_timeout()) => {
+                    self.wait_before_retry(&method, path, attempt, None, None).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| parse_retry_after(v, SystemTime::now()));
+            let body = response.text().await?;
+
+            if status.is_success() {
+                return parse_api_body(&body);
+            }
+            let retryable = status == StatusCode::TOO_MANY_REQUESTS
+                || (idempotent
+                    && matches!(
+                        status,
+                        StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    ));
+            if last || !retryable {
+                return Err(ApiError::HttpStatus { status, body });
+            }
+            if let Some(wait) = retry_after.filter(|w| *w > self.retry.max_delay) {
+                return Err(ApiError::RetryAfterTooLong { status, retry_after: wait });
+            }
+            self.wait_before_retry(&method, path, attempt, Some(status), retry_after).await;
+            attempt += 1;
+        }
+    }
+
+    fn build_request<Q, F>(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&Q>,
+        form: Option<&F>,
+        extra_headers: Option<&HashMap<&str, String>>,
+    ) -> reqwest::RequestBuilder
+    where
+        Q: Serialize + ?Sized,
+        F: Serialize + ?Sized,
+    {
         let url = format!("{}{}", self.base_url, path);
         let mut req = self
             .client
@@ -424,7 +565,7 @@ impl ApiClient {
 
         if let Some(extra_headers) = extra_headers {
             for (name, value) in extra_headers {
-                req = req.header(name, value);
+                req = req.header(*name, value);
             }
         }
 
@@ -435,17 +576,47 @@ impl ApiClient {
         if let Some(form) = form {
             req = req.form(form);
         }
-
-        let response = req.send().await?;
-        let status = response.status();
-        let body = response.text().await?;
-
-        if !status.is_success() {
-            return Err(ApiError::HttpStatus { status, body });
-        }
-
-        parse_api_body(&body)
+        req
     }
+
+    async fn wait_before_retry(
+        &self,
+        method: &Method,
+        path: &str,
+        attempt: u32,
+        status: Option<StatusCode>,
+        retry_after: Option<Duration>,
+    ) {
+        let wait = retry_after.unwrap_or_else(|| self.retry.backoff(attempt, jitter()));
+        if let Some(hook) = &self.on_retry {
+            (hook.0)(&RetryNotice {
+                method: method.clone(),
+                path: path.to_string(),
+                attempt,
+                status,
+                wait,
+                from_retry_after: retry_after.is_some(),
+            });
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// A `Retry-After` value: whole seconds, or an HTTP date (a date in the past means now).
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    Some(at.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+/// A number from 0 to 1, different each call; enough to keep clients from retrying in step.
+fn jitter() -> f64 {
+    use std::hash::BuildHasher;
+    let n = std::collections::hash_map::RandomState::new().hash_one(SystemTime::now());
+    (n >> 11) as f64 / (1u64 << 53) as f64
 }
 
 fn parse_api_body(body: &str) -> Result<Value, ApiError> {
@@ -462,7 +633,45 @@ fn parse_api_body(body: &str) -> Result<Value, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_api_body;
+    use super::{parse_api_body, parse_retry_after, RetryPolicy};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn retry_after_in_seconds() {
+        assert_eq!(parse_retry_after(" 120 ", SystemTime::now()), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after("0", SystemTime::now()), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_after_as_http_date() {
+        let now = httpdate::parse_http_date("Sun, 06 Dec 2026 15:00:00 GMT").unwrap();
+        assert_eq!(
+            parse_retry_after("Sun, 06 Dec 2026 15:00:45 GMT", now),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(parse_retry_after("Sun, 06 Dec 2026 14:59:00 GMT", now), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_after_garbage_is_ignored() {
+        assert_eq!(parse_retry_after("soon", SystemTime::now()), None);
+        assert_eq!(parse_retry_after("-5", SystemTime::now()), None);
+    }
+
+    #[test]
+    fn backoff_doubles_and_stops_at_the_cap() {
+        let p = RetryPolicy {
+            max_attempts: 10,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(5),
+        };
+        assert_eq!(p.backoff(1, 1.0), Duration::from_secs(1));
+        assert_eq!(p.backoff(2, 1.0), Duration::from_secs(2));
+        assert_eq!(p.backoff(3, 1.0), Duration::from_secs(4));
+        assert_eq!(p.backoff(4, 1.0), Duration::from_secs(5));
+        assert_eq!(p.backoff(40, 1.0), Duration::from_secs(5));
+        assert_eq!(p.backoff(2, 0.0), Duration::from_secs(1));
+    }
 
     #[test]
     fn parse_json_body() {

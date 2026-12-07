@@ -1,10 +1,14 @@
 //! Fetching members, campouts and attendance from TroopTrack, for the interactive sync on
 //! `/admin/trooptrack`.
 //!
-//! A TroopTrack user token lasts about an hour, so there is no background job: the treasurer
-//! types their TroopTrack username and password into the sync form, and that one request signs
-//! in, fetches everything and stores it. The token and password live only for that request;
-//! neither is stored or logged.
+//! A TroopTrack user token lasts about an hour, so nothing syncs on a schedule: an admin signs
+//! in to TroopTrack with their username and password (`sign_in`), the user token they get back
+//! is stored encrypted for a while (`tt_token`), and each sync they start runs in the
+//! background with that token (`tt_sync_job`). The password is used once and never stored or
+//! logged.
+//!
+//! Requests that TroopTrack turns away for now (429, or a 5xx gateway error on a GET) are
+//! retried by the client, waiting as long as `Retry-After` says (see `RetryPolicy`).
 //!
 //! TroopTrack's swagger leaves most response bodies undocumented, so the parsing here is
 //! deliberately tolerant (a list may come bare or wrapped in an object, ids as numbers or
@@ -15,21 +19,57 @@ use chrono::{Datelike, NaiveDate};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use trooptrack_api_client::{ApiClient, ApiClientConfig, ApiError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use trooptrack_api_client::{ApiClient, ApiClientConfig, ApiError, RetryHook, RetryPolicy};
 
 /// Event and user details are fetched one request each; this many at a time.
 const DETAIL_CONCURRENCY: usize = 4;
 
-/// Server-side TroopTrack settings. Present only when `TT_PARTNER_TOKEN` is set.
+/// The longest sign-in waits for a `Retry-After`: the admin is waiting on that page.
+const SIGN_IN_MAX_WAIT: Duration = Duration::from_secs(10);
+
+/// Server-side TroopTrack settings and the sync job. Present only when `TT_PARTNER_TOKEN` is set.
 pub struct TtConfig {
     pub base_url: String,
     pub partner_token: SecretString,
+    /// Encrypts stored user tokens (`TT_TOKEN_KEY`).
+    pub cipher: crate::tt_token::TokenCipher,
+    /// How long a user token is kept (`TT_TOKEN_TTL_MINUTES`).
+    pub token_ttl: chrono::Duration,
+    /// Retries during a sync. Sign-in uses the same policy but waits at most 10 seconds.
+    pub retry: RetryPolicy,
+    /// A sync gives up after this long.
+    pub job_timeout: Duration,
+    /// The running or last sync.
+    pub jobs: crate::tt_sync_job::SyncJobs,
+}
+
+impl TtConfig {
+    pub fn new(base_url: String, partner_token: SecretString, cipher: crate::tt_token::TokenCipher, token_ttl: chrono::Duration) -> Self {
+        TtConfig {
+            base_url,
+            partner_token,
+            cipher,
+            token_ttl,
+            // A sync runs in the background, so it can wait out a long Retry-After.
+            retry: RetryPolicy { max_attempts: 5, base_delay: Duration::from_secs(1), max_delay: Duration::from_secs(5 * 60) },
+            job_timeout: Duration::from_secs(30 * 60),
+            jobs: Default::default(),
+        }
+    }
+
+    fn client(&self, retry: RetryPolicy, token: Option<&SecretString>, on_retry: Option<RetryHook>) -> Result<ApiClient, ApiError> {
+        let mut c = ApiClientConfig::new(self.partner_token.expose_secret());
+        c.base_url = self.base_url.clone();
+        c.user_token = token.map(|t| t.expose_secret().to_string());
+        c.retry = retry;
+        c.on_retry = on_retry;
+        ApiClient::new(c)
+    }
 }
 
 pub struct SyncRequest {
-    pub username: String,
-    pub password: SecretString,
     pub start_on: NaiveDate,
     pub end_on: NaiveDate,
     /// Case-insensitive substrings of TroopTrack's event type ("Campout"); empty means every type.
@@ -65,14 +105,77 @@ pub struct SyncResult {
 pub enum SyncError {
     #[error("TroopTrack rejected the username or password")]
     BadLogin,
+    /// A 401 to a request carrying the user token: it expired or was revoked.
+    #[error("TroopTrack no longer accepts the user token")]
+    TokenRejected,
+    /// TroopTrack asked to wait longer than the retry policy allows.
+    #[error("TroopTrack asked us to wait {0:?}")]
+    Busy(Duration),
     #[error("TroopTrack request failed: {0}")]
     Api(String),
 }
 
 impl From<ApiError> for SyncError {
     fn from(e: ApiError) -> Self {
-        // The error text can include a response body but never the request's credentials.
-        SyncError::Api(e.to_string())
+        match e {
+            ApiError::HttpStatus { status, .. } if status == reqwest::StatusCode::UNAUTHORIZED => SyncError::TokenRejected,
+            ApiError::RetryAfterTooLong { retry_after, .. } => SyncError::Busy(retry_after),
+            // The error text can include a response body but never the request's credentials.
+            e => SyncError::Api(e.to_string()),
+        }
+    }
+}
+
+/// What a running sync is doing, for the page to show.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgressState {
+    pub step: String,
+    /// Requests done and planned in this step; 0 of 0 for a single request.
+    pub done: usize,
+    pub total: usize,
+    /// When TroopTrack has asked us to slow down: the end of the current wait.
+    pub waiting_until: Option<Instant>,
+    /// Requests retried so far in this sync.
+    pub retries: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct Progress(Mutex<ProgressState>);
+
+impl Progress {
+    pub fn get(&self) -> ProgressState {
+        self.0.lock().expect("progress lock").clone()
+    }
+
+    pub fn step(&self, step: &str, total: usize) {
+        let mut p = self.0.lock().expect("progress lock");
+        (p.step, p.done, p.total, p.waiting_until) = (step.to_string(), 0, total, None);
+    }
+
+    fn tick(&self) {
+        let mut p = self.0.lock().expect("progress lock");
+        p.done += 1;
+        p.waiting_until = None;
+    }
+
+    fn retrying(&self, wait: Duration) {
+        let mut p = self.0.lock().expect("progress lock");
+        p.retries += 1;
+        let until = Instant::now() + wait;
+        p.waiting_until = Some(p.waiting_until.map_or(until, |u| u.max(until)));
+    }
+}
+
+/// Signs in to TroopTrack and returns the user token.
+pub async fn sign_in(cfg: &TtConfig, username: &str, password: &SecretString) -> Result<SecretString, SyncError> {
+    let retry = RetryPolicy { max_delay: cfg.retry.max_delay.min(SIGN_IN_MAX_WAIT), ..cfg.retry.clone() };
+    let mut client = cfg.client(retry, None, None)?;
+    match client.authenticate(username, password.expose_secret()).await {
+        Ok(_) => client.user_token().map(|t| SecretString::from(t.to_string())).ok_or(SyncError::BadLogin),
+        Err(ApiError::HttpStatus { status, .. }) if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            Err(SyncError::BadLogin)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -89,22 +192,23 @@ pub fn current_scouting_year_range(today: NaiveDate) -> (NaiveDate, NaiveDate) {
     (NaiveDate::from_ymd_opt(first, 8, 1).expect("valid"), NaiveDate::from_ymd_opt(first + 1, 7, 31).expect("valid"))
 }
 
-pub async fn sync(cfg: &TtConfig, req: SyncRequest) -> Result<SyncResult, SyncError> {
-    let mut api_cfg = ApiClientConfig::new(cfg.partner_token.expose_secret());
-    api_cfg.base_url = cfg.base_url.clone();
-    let mut client = ApiClient::new(api_cfg)?;
+/// Fetches members, the events in the range with their attendance, and every member's
+/// households, using a user token from `sign_in`.
+pub async fn sync(cfg: &TtConfig, token: &SecretString, req: SyncRequest, progress: Arc<Progress>) -> Result<SyncResult, SyncError> {
+    let hook = {
+        let progress = progress.clone();
+        RetryHook::new(move |n| {
+            tracing::warn!(path = %n.path, status = ?n.status, attempt = n.attempt, wait_ms = n.wait.as_millis() as u64, "trooptrack request will be retried");
+            progress.retrying(n.wait);
+        })
+    };
+    let client = cfg.client(cfg.retry.clone(), Some(token), Some(hook))?;
 
-    match client.authenticate(&req.username, req.password.expose_secret()).await {
-        Ok(_) if client.user_token().is_some() => {}
-        Ok(_) => return Err(SyncError::BadLogin),
-        Err(ApiError::HttpStatus { status, .. }) if status.is_client_error() => return Err(SyncError::BadLogin),
-        Err(e) => return Err(e.into()),
-    }
-    drop(req.password);
-
+    progress.step("Fetching members", 0);
     let users_body = client.get_users().await?;
     let users = parse_users(&users_body);
     let emails = parse_user_emails(&users_body);
+    progress.step("Fetching the event list", 0);
     let listed = parse_event_list(
         &client.get_events(&req.start_on.to_string(), &req.end_on.to_string()).await?,
     );
@@ -115,11 +219,14 @@ pub async fn sync(cfg: &TtConfig, req: SyncRequest) -> Result<SyncResult, SyncEr
     let client = Arc::new(client);
     let sem = Arc::new(tokio::sync::Semaphore::new(DETAIL_CONCURRENCY));
     let mut set = tokio::task::JoinSet::new();
+    progress.step("Fetching event details", wanted.len());
     for (i, e) in wanted.iter().enumerate() {
-        let (client, sem, id) = (client.clone(), sem.clone(), e.id);
+        let (client, sem, id, progress) = (client.clone(), sem.clone(), e.id, progress.clone());
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
-            (i, client.get_event(id).await)
+            let res = client.get_event(id).await;
+            progress.tick();
+            (i, res)
         });
     }
     let mut details: Vec<Option<Value>> = vec![None; wanted.len()];
@@ -131,20 +238,28 @@ pub async fn sync(cfg: &TtConfig, req: SyncRequest) -> Result<SyncResult, SyncEr
     // Then each user's households, same concurrency. A failed request is not fatal: that user
     // just keeps their stored memberships. The error text is not logged because a response body
     // can carry fields (money accounts) that must never reach the log.
+    // A 401 here means the token ran out mid-sync: say so rather than mark everyone failed.
     let mut set = tokio::task::JoinSet::new();
+    progress.step("Fetching members' households", users.len());
     for u in &users {
-        let (client, sem, id) = (client.clone(), sem.clone(), u.tt_user_id);
+        let (client, sem, id, progress) = (client.clone(), sem.clone(), u.tt_user_id, progress.clone());
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
+            let res = client.get_user(id).await;
+            progress.tick();
+            if matches!(&res, Err(ApiError::HttpStatus { status, .. }) if *status == reqwest::StatusCode::UNAUTHORIZED) {
+                return Err(SyncError::TokenRejected);
+            }
             // An unexpected body counts as a failed request, like a transport error.
-            (id, client.get_user(id).await.ok().and_then(|v| parse_user_households(&v)))
+            Ok((id, res.ok().and_then(|v| parse_user_households(&v))))
         });
     }
     let mut hh = HouseholdData { emails, ..Default::default() };
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((id, Some(households))) => hh.fetched.push(UserHouseholds { tt_user_id: id, households }),
-            Ok((id, None)) => hh.failed.push(id),
+            Ok(Ok((id, Some(households)))) => hh.fetched.push(UserHouseholds { tt_user_id: id, households }),
+            Ok(Ok((id, None))) => hh.failed.push(id),
+            Ok(Err(e)) => return Err(e),
             Err(e) => return Err(SyncError::Api(format!("user fetch task failed: {e}"))),
         }
     }

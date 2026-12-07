@@ -169,9 +169,20 @@ async fn serve() -> Result<()> {
         ceremony: Arc::new(ceremony),
         invite_ttl: chrono::Duration::hours(i64::from(cfg.invite_ttl_hours)),
         auth_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
-        trooptrack: cfg.tt_partner_token.map(|partner_token| {
-            Arc::new(t15_fundraiser::trooptrack::TtConfig { base_url: cfg.tt_base_url.clone(), partner_token })
-        }),
+        trooptrack: match (cfg.tt_partner_token, &cfg.tt_token_key) {
+            (Some(partner_token), Some(key)) => {
+                let cipher = t15_fundraiser::tt_token::TokenCipher::from_base64(secrecy::ExposeSecret::expose_secret(key))
+                    .map_err(|e| anyhow::anyhow!("TT_TOKEN_KEY: {e}"))?;
+                Some(Arc::new(t15_fundraiser::trooptrack::TtConfig::new(
+                    cfg.tt_base_url.clone(),
+                    partner_token,
+                    cipher,
+                    chrono::Duration::minutes(i64::from(cfg.tt_token_ttl_minutes)),
+                )))
+            }
+            // Config::from_env requires the key whenever the partner token is set.
+            _ => None,
+        },
     };
     let app = router(state, Some(StaticDirs { static_dir: cfg.static_dir, frontend_dir: cfg.frontend_dir }));
 

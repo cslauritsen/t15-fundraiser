@@ -14,8 +14,10 @@
 //!   GET /admin/annual-fees     -> annual camping fee report for one scouting year (`?year=`).
 //!   GET /admin/annual-fees.csv -> annual fees CSV (all years, or `?year=`).
 //!   GET /admin/trooptrack      -> TroopTrack sync form, last sync, and the synced campouts.
-//!   POST /admin/trooptrack     -> sign in to TroopTrack with the submitted credentials, fetch
-//!                                 members, campouts and attendance, and store them.
+//!   POST /admin/trooptrack     -> start a background sync of members, campouts and attendance,
+//!                                 signing in to TroopTrack first when a password is given (the
+//!                                 token is kept, encrypted, for the next sync; see `tt_token`).
+//!   POST /admin/trooptrack/forget -> delete this admin's stored TroopTrack sign-in.
 //!   GET /admin/members         -> TroopTrack members with campout attendance and the local
 //!                                 active flag; filter by youth/adult and active, sort.
 //!   POST /admin/members        -> mark a member active or inactive.
@@ -33,7 +35,7 @@
 //! names or emails are sent with `Cache-Control: no-store`.
 
 use crate::auth::{self, AdminSession};
-use crate::{AppState, admin_households, db, export, name_match, trooptrack};
+use crate::{AppState, admin_households, db, export, name_match, trooptrack, tt_sync_job, tt_token};
 use axum::{
     Form, Router,
     extract::{Query, State},
@@ -57,6 +59,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/annual-fees", get(annual_fees_page))
         .route("/admin/annual-fees.csv", get(annual_fees_csv))
         .route("/admin/trooptrack", get(trooptrack_page).post(trooptrack_sync))
+        .route("/admin/trooptrack/forget", post(trooptrack_forget))
         .route("/admin/members", get(members_page).post(members_action))
         .route("/admin/households", get(admin_households::households_page).post(admin_households::households_action))
         .route("/admin/households/link", post(crate::admin_links::link_action))
@@ -288,6 +291,12 @@ async fn admin_logout(State(st): State<AppState>, session: Option<AdminSession>,
             return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not log out. Please try again.");
         }
     };
+    // Signing out of the app also signs out of TroopTrack here.
+    if let Some(user_id) = session.as_ref().map(|s| s.user_id)
+        && let Err(e) = st.db.call(move |c| tt_token::forget(c, user_id)).await
+    {
+        tracing::error!("admin logout: forgetting the trooptrack token failed: {e:#}");
+    }
     // Logging out works without a valid session (it only clears the cookie), so the email may be absent.
     tracing::info!("admin {} signed out", session.as_ref().map_or("(no session)", |s| s.email.as_str()));
     // Redirect to the homepage rather than back to /admin: some password managers auto-follow
@@ -658,7 +667,10 @@ const TT_MAX_RANGE_DAYS: i64 = 400;
 
 #[derive(Deserialize)]
 struct TtSyncForm {
+    /// Both absent when the admin has a stored sign-in and the form doesn't ask for them.
+    #[serde(default)]
     username: String,
+    #[serde(default)]
     password: String,
     start_on: String,
     end_on: String,
@@ -673,19 +685,39 @@ struct TtFormValues {
     event_types: String,
 }
 
-enum TtNotice {
-    Synced { run: db::TtSyncRun, youth: usize, unknown: usize, types_seen: Vec<String>, hh: admin_households::HouseholdSyncSummary },
-    Error(String),
+/// Everything the TroopTrack page shows.
+struct TtView<'a> {
+    configured: bool,
+    error: Option<&'a str>,
+    /// The running or last sync.
+    job: Option<&'a tt_sync_job::Job>,
+    /// This admin's stored TroopTrack sign-in: username and when it expires.
+    signed_in: Option<(&'a str, DateTime<chrono::Utc>)>,
+    token_ttl_minutes: i64,
+    values: &'a TtFormValues,
+    last: Option<&'a db::TtSyncRun>,
+    events: &'a [db::TtEventSummary],
+    unknown: &'a [db::TtUser],
+    campout_rate_cents: Option<i64>,
+    offset: FixedOffset,
 }
 
-async fn trooptrack_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession) -> Response {
-    tracing::info!(email, "admin viewed trooptrack sync page");
-    render_trooptrack(&st, None, None).await
+/// How often the page reloads itself while a sync runs.
+const TT_REFRESH_SECS: u32 = 3;
+
+async fn trooptrack_page(State(st): State<AppState>, AdminSession { user_id, email, .. }: AdminSession) -> Response {
+    // The page reloads every few seconds during a sync; don't log every reload.
+    if st.trooptrack.as_ref().is_some_and(|c| c.jobs.is_running()) {
+        tracing::debug!(email, "admin viewed trooptrack sync page");
+    } else {
+        tracing::info!(email, "admin viewed trooptrack sync page");
+    }
+    render_trooptrack(&st, user_id, None, None).await
 }
 
 async fn trooptrack_sync(
     State(st): State<AppState>,
-    AdminSession { email, .. }: AdminSession,
+    AdminSession { user_id, email, .. }: AdminSession,
     headers: HeaderMap,
     Form(form): Form<TtSyncForm>,
 ) -> Response {
@@ -708,7 +740,7 @@ async fn trooptrack_sync(
     let fail = |msg: &str, values: TtFormValues| {
         let st = st.clone();
         let msg = msg.to_string();
-        async move { render_trooptrack(&st, Some(TtNotice::Error(msg)), Some(values)).await }
+        async move { render_trooptrack(&st, user_id, Some(msg), Some(values)).await }
     };
 
     let parse = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
@@ -718,85 +750,98 @@ async fn trooptrack_sync(
     if end < start || (end - start).num_days() > TT_MAX_RANGE_DAYS {
         return fail(&format!("The end date must be after the start date, and at most {TT_MAX_RANGE_DAYS} days later."), values).await;
     }
-    if values.username.is_empty() || secrecy::ExposeSecret::expose_secret(&password).is_empty() {
-        return fail("Enter your TroopTrack username and password.", values).await;
+    if cfg.jobs.is_running() {
+        return fail("A sync is already running. Wait for it to finish.", values).await;
     }
+
+    // A password means sign in (again); without one, use the stored sign-in.
+    let token = if !secrecy::ExposeSecret::expose_secret(&password).is_empty() {
+        if values.username.is_empty() {
+            return fail("Enter your TroopTrack username and password.", values).await;
+        }
+        let token = match trooptrack::sign_in(&cfg, &values.username, &password).await {
+            Ok(t) => t,
+            Err(trooptrack::SyncError::BadLogin) => {
+                tracing::warn!(email, "trooptrack sign-in rejected");
+                return fail("TroopTrack didn't accept that username and password.", values).await;
+            }
+            Err(trooptrack::SyncError::Busy(wait)) => {
+                tracing::warn!(email, wait_secs = wait.as_secs(), "trooptrack sign-in: asked to wait");
+                let msg = format!(
+                    "TroopTrack is limiting requests and asked us to wait {}. Try again after that.",
+                    tt_sync_job::human(wait)
+                );
+                return fail(&msg, values).await;
+            }
+            Err(e) => {
+                tracing::error!(email, "trooptrack sign-in failed: {e:#}");
+                return fail("Couldn't sign in to TroopTrack. Try again in a minute; if it keeps failing, check the server log.", values).await;
+            }
+        };
+        drop(password);
+        let (cfg2, stored, tt_username, now) = (cfg.clone(), token.clone(), values.username.clone(), (st.now)());
+        // Not fatal: the sync still runs, the admin just signs in again next time.
+        if let Err(e) = st
+            .db
+            .call(move |c| tt_token::store(c, &cfg2.cipher, user_id, &tt_username, &stored, now, cfg2.token_ttl))
+            .await
+        {
+            tracing::error!(email, "storing the trooptrack token failed: {e:#}");
+        }
+        tracing::info!(email, "signed in to trooptrack");
+        token
+    } else {
+        let (cfg2, now) = (cfg.clone(), (st.now)());
+        match st.db.call(move |c| tt_token::load(c, &cfg2.cipher, user_id, now)).await {
+            Ok(Some(t)) => t.token,
+            Ok(None) => return fail("Enter your TroopTrack username and password.", values).await,
+            Err(e) => {
+                tracing::error!(email, "loading the trooptrack token failed: {e:#}");
+                return fail("Couldn't load your TroopTrack sign-in. Enter your username and password.", values).await;
+            }
+        }
+    };
+
     let types: Vec<String> =
         values.event_types.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
-
-    let started = std::time::Instant::now();
-    let req = trooptrack::SyncRequest {
-        username: values.username.clone(),
-        password,
-        start_on: start,
-        end_on: end,
-        event_types: types.clone(),
-    };
-    let result = match trooptrack::sync(&cfg, req).await {
-        Ok(r) => r,
-        Err(trooptrack::SyncError::BadLogin) => {
-            tracing::warn!(email, "trooptrack sync: sign-in rejected");
-            return fail("TroopTrack didn't accept that username and password.", values).await;
-        }
-        Err(e) => {
-            tracing::error!(email, "trooptrack sync failed: {e:#}");
-            return fail("Couldn't fetch from TroopTrack. Try again in a minute; if it keeps failing, check the server log.", values).await;
-        }
-    };
-
-    let snap = result.snapshot;
-    let attended: Vec<&db::TtAttendance> = snap.attendance.iter().filter(|a| a.attended).collect();
-    let run = db::TtSyncRun {
-        synced_by: email.clone(),
-        synced_at: db::ts((st.now)()),
-        start_on: start.to_string(),
-        end_on: end.to_string(),
-        event_types: types.join(", "),
-        users: snap.users.len() as i64,
-        events: snap.events.len() as i64,
-        attendees: attended.len() as i64,
-    };
-    let youth = snap.users.iter().filter(|u| u.kind == db::MemberKind::Youth).count();
-    let unknown = snap.users.iter().filter(|u| u.kind == db::MemberKind::Unknown).count();
-    let stored_run = run.clone();
-    let household_data = result.households;
-    let hh = match st
-        .db
-        .call(move |c| {
-            db::store_tt_snapshot(c, &snap, &stored_run)?;
-            admin_households::store_sync_households(c, &household_data, &stored_run.synced_at)
-        })
-        .await
-    {
-        Ok(hh) => hh,
-        Err(e) => {
-            tracing::error!(email, "trooptrack sync: storing failed: {e:#}");
-            return fail("Fetched from TroopTrack but couldn't save it. Check the server log.", values).await;
-        }
-    };
-    tracing::info!(
-        email,
-        users = run.users,
-        youth,
-        unknown,
-        events = run.events,
-        attendees = run.attendees,
-        households = hh.households,
-        household_fetches_failed = hh.failed,
-        billing_choices_cleared = hh.cleared_billing,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "trooptrack sync stored"
-    );
-    let notice = TtNotice::Synced { run, youth, unknown, types_seen: result.event_types_seen.into_iter().collect(), hh };
-    render_trooptrack(&st, Some(notice), Some(values)).await
+    let req = trooptrack::SyncRequest { start_on: start, end_on: end, event_types: types };
+    if !tt_sync_job::start(&st, cfg, user_id, email.clone(), token, req) {
+        return fail("A sync is already running. Wait for it to finish.", values).await;
+    }
+    tracing::info!(email, %start, %end, "trooptrack sync started");
+    Redirect::to("/admin/trooptrack").into_response()
 }
 
-async fn render_trooptrack(st: &AppState, notice: Option<TtNotice>, values: Option<TtFormValues>) -> Response {
+async fn trooptrack_forget(
+    State(st): State<AppState>,
+    AdminSession { user_id, email, .. }: AdminSession,
+    headers: HeaderMap,
+) -> Response {
+    if foreign_origin(&st, &headers) {
+        tracing::warn!(email, "trooptrack forget rejected: foreign origin");
+        return page(axum::http::StatusCode::FORBIDDEN, "Request refused.");
+    }
+    if let Err(e) = st.db.call(move |c| tt_token::forget(c, user_id)).await {
+        tracing::error!(email, "forgetting the trooptrack token failed: {e:#}");
+        return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not sign out of TroopTrack. Please try again.");
+    }
+    tracing::info!(email, "signed out of trooptrack");
+    Redirect::to("/admin/trooptrack").into_response()
+}
+
+async fn render_trooptrack(st: &AppState, user_id: i64, error: Option<String>, values: Option<TtFormValues>) -> Response {
+    let (tt, now) = (st.trooptrack.clone(), (st.now)());
     let loaded = st
         .db
-        .call(|c| Ok((db::last_tt_sync(c)?, db::list_tt_events(c)?, db::tt_users_of_unknown_kind(c)?)))
+        .call(move |c| {
+            let signed_in = match &tt {
+                Some(cfg) => tt_token::load(c, &cfg.cipher, user_id, now)?.map(|t| (t.tt_username, t.expires_at)),
+                None => None,
+            };
+            Ok((db::last_tt_sync(c)?, db::list_tt_events(c)?, db::tt_users_of_unknown_kind(c)?, signed_in))
+        })
         .await;
-    let (last, events, unknown) = match loaded {
+    let (last, events, unknown, signed_in) = match loaded {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("admin: loading trooptrack data failed: {e:#}");
@@ -817,42 +862,70 @@ async fn render_trooptrack(st: &AppState, notice: Option<TtNotice>, values: Opti
             event_types: last.as_ref().map(|r| r.event_types.clone()).unwrap_or_else(|| "Campout".into()),
         }
     });
+    let job = st.trooptrack.as_ref().and_then(|c| c.jobs.current());
+    let running = job.as_ref().is_some_and(|j| j.outcome.is_none());
     let offset = st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset());
-    let rate = st.catalog.annual_fee.as_ref().and_then(|c| c.campout_rate_cents);
-    private_page(
-        "TroopTrack sync",
-        &trooptrack_html(st.trooptrack.is_some(), notice.as_ref(), &values, last.as_ref(), &events, &unknown, rate, offset),
-    )
+    let view = TtView {
+        configured: st.trooptrack.is_some(),
+        error: error.as_deref(),
+        job: job.as_ref(),
+        signed_in: signed_in.as_ref().map(|(u, t)| (u.as_str(), *t)),
+        token_ttl_minutes: st.trooptrack.as_ref().map_or(0, |c| c.token_ttl.num_minutes()),
+        values: &values,
+        last: last.as_ref(),
+        events: &events,
+        unknown: &unknown,
+        campout_rate_cents: st.catalog.annual_fee.as_ref().and_then(|c| c.campout_rate_cents),
+        offset,
+    };
+    let resp = private_page("TroopTrack sync", &trooptrack_html(&view));
+    if running {
+        // Reload until the sync ends; works without JavaScript.
+        ([(axum::http::header::REFRESH, TT_REFRESH_SECS.to_string())], resp).into_response()
+    } else {
+        resp
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn trooptrack_html(
-    configured: bool,
-    notice: Option<&TtNotice>,
-    v: &TtFormValues,
-    last: Option<&db::TtSyncRun>,
-    events: &[db::TtEventSummary],
-    unknown: &[db::TtUser],
-    campout_rate_cents: Option<i64>,
-    offset: FixedOffset,
-) -> String {
-    let esc = |s: &str| html_escape(s);
-    let mut h = String::from("<h1>TroopTrack sync</h1>");
-    if !configured {
-        h += "<p class=\"alert\">TroopTrack sync is off: set <code>TT_PARTNER_TOKEN</code> on the server.</p>";
-    }
+/// "3:42 PM" in the catalog's time zone.
+fn local_time(t: DateTime<chrono::Utc>, offset: FixedOffset) -> String {
+    t.with_timezone(&offset).format("%-I:%M %p").to_string()
+}
 
-    match notice {
-        Some(TtNotice::Error(msg)) => h += &format!("<p class=\"alert\">{}</p>", esc(msg)),
-        Some(TtNotice::Synced { run, youth, unknown, types_seen, hh }) => {
+/// The running sync's progress, or how the last one ended.
+fn tt_job_html(job: &tt_sync_job::Job, offset: FixedOffset) -> String {
+    let esc = |s: &str| html_escape(s);
+    let Some((finished_at, outcome)) = &job.outcome else {
+        let p = job.progress.get();
+        let mut h = format!(
+            "<div class=\"notice\"><p><strong>Sync running</strong>, started by {} at {}.</p><p>{}",
+            esc(&job.started_by),
+            local_time(job.started_at, offset),
+            esc(&p.step),
+        );
+        if p.total > 0 {
+            h += &format!(": {} of {}", p.done, p.total);
+        }
+        h += "…</p>";
+        if let Some(left) = p.waiting_until.and_then(|u| u.checked_duration_since(std::time::Instant::now())) {
             h += &format!(
+                "<p>TroopTrack asked us to slow down; trying again in {}.</p>",
+                tt_sync_job::human(std::time::Duration::from_secs(left.as_secs().max(1)))
+            );
+        }
+        h += "<p><small>This page updates itself until the sync is done. You can leave it; the sync keeps going.</small></p></div>";
+        return h;
+    };
+    let when = format!("<p><small>Sync started by {} finished at {}.</small></p>", esc(&job.started_by), local_time(*finished_at, offset));
+    match outcome {
+        tt_sync_job::Outcome::Failed(msg) => format!("<p class=\"alert\">{}</p>{when}", esc(msg)),
+        tt_sync_job::Outcome::Synced(tt_sync_job::Synced { run, youth, unknown, types_seen, hh }) => {
+            let mut h = format!(
                 "<p class=\"notice\"><strong>Synced.</strong> {} members ({youth} youth), {} events, {} attendees.</p>",
                 run.users, run.events, run.attendees
             );
-            h += &format!(
-                "<p>{} households (<a href=\"/admin/households\">view</a>).</p>",
-                hh.households
-            );
+            h += &when;
+            h += &format!("<p>{} households (<a href=\"/admin/households\">view</a>).</p>", hh.households);
             if hh.failed > 0 {
                 h += &format!(
                     "<p class=\"alert\">{} members' household details couldn't be fetched; their households \
@@ -878,9 +951,26 @@ fn trooptrack_html(
                     types_seen.iter().map(|t| esc(t)).collect::<Vec<_>>().join(", ")
                 );
             }
+            h
         }
-        None => {}
     }
+}
+
+fn trooptrack_html(view: &TtView) -> String {
+    let TtView { configured, error, job, signed_in, token_ttl_minutes, values: v, last, events, unknown, campout_rate_cents, offset } =
+        *view;
+    let esc = |s: &str| html_escape(s);
+    let mut h = String::from("<h1>TroopTrack sync</h1>");
+    if !configured {
+        h += "<p class=\"alert\">TroopTrack sync is off: set <code>TT_PARTNER_TOKEN</code> on the server.</p>";
+    }
+    if let Some(msg) = error {
+        h += &format!("<p class=\"alert\">{}</p>", esc(msg));
+    }
+    if let Some(job) = job {
+        h += &tt_job_html(job, offset);
+    }
+    let running = job.is_some_and(|j| j.outcome.is_none());
 
     match last {
         Some(r) => {
@@ -897,22 +987,41 @@ fn trooptrack_html(
     }
 
     if configured {
+        let sign_in = match signed_in {
+            Some((tt_username, until)) => format!(
+                "<p>Signed in to TroopTrack as <strong>{}</strong> until {}.</p>",
+                esc(tt_username),
+                local_time(until, offset)
+            ),
+            None => format!(
+                "<p><label>TroopTrack username<br><input name=\"username\" autocomplete=\"username\" required value=\"{}\"></label></p>\
+                 <p><label>TroopTrack password<br><input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label></p>",
+                esc(&v.username)
+            ),
+        };
+        let button = if running {
+            "<button class=\"btn-primary\" type=\"submit\" disabled>Sync running…</button>"
+        } else {
+            "<button class=\"btn-primary\" type=\"submit\">Sync from TroopTrack</button>"
+        };
         h += &format!(
-            "<form method=\"post\" action=\"/admin/trooptrack\">\
-             <p><label>TroopTrack username<br><input name=\"username\" autocomplete=\"username\" required value=\"{}\"></label></p>\
-             <p><label>TroopTrack password<br><input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label></p>\
+            "<form method=\"post\" action=\"/admin/trooptrack\">{sign_in}\
              <p><label>From <input name=\"start_on\" type=\"date\" required value=\"{}\"></label> \
                 <label>to <input name=\"end_on\" type=\"date\" required value=\"{}\"></label></p>\
              <p><label>Event types (comma-separated; blank for all)<br><input name=\"event_types\" size=\"40\" value=\"{}\"></label></p>\
-             <p><button class=\"btn-primary\" type=\"submit\">Sync from TroopTrack</button></p>\
-             <p><small>Your TroopTrack password is used once, to sign in for this sync, and is not saved. \
-             Syncing now also fetches every member's households, so it takes longer: a few minutes.</small></p>\
+             <p>{button}</p>\
+             <p><small>Your TroopTrack password is used once, to sign in, and is not saved. TroopTrack's sign-in \
+             is kept, encrypted, for {token_ttl_minutes} minutes so you can sync again without your password. \
+             A sync runs in the background and fetches every member's households, so it takes a few minutes.</small></p>\
              </form>",
-            esc(&v.username),
             esc(&v.start_on),
             esc(&v.end_on),
             esc(&v.event_types),
         );
+        if signed_in.is_some() {
+            h += "<form method=\"post\" action=\"/admin/trooptrack/forget\">\
+                  <button class=\"btn-subtle\" type=\"submit\">Sign out of TroopTrack</button></form>";
+        }
     }
 
     if !unknown.is_empty() {

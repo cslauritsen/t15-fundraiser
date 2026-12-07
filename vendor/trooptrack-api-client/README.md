@@ -12,5 +12,12 @@ Differences from upstream:
   `../t15-fundraiser-patches/troop15-mcp-lenient-models.patch` (apply it there with `git apply`);
   once it's upstream, this copy matches again.
 
+- `src/lib.rs` retries requests (`RetryPolicy`, `RetryHook`, `ApiError::RetryAfterTooLong`): a
+  429 for any method, and 502/503/504, connection failures and timeouts for idempotent methods,
+  waiting as `Retry-After` says or backing off with jitter. `Cargo.toml` adds `tokio` (time) and
+  `httpdate` for it. The same change for troop15-mcp is
+  `../t15-fundraiser-patches/troop15-mcp-retry.patch` (`git apply` there; troop15-mcp already
+  depends on tokio, so only `httpdate` needs adding to its manifest).
+
 Once the crate is published, drop this directory, remove it from the workspace `members`, and
 point `backend/Cargo.toml` at the git or registry dependency instead.

@@ -1,6 +1,7 @@
 # Vendored from troop15-mcp (crates/trooptrack-api-client @ 4cbf03c) until it is published.
 # Local changes: standalone manifest (no workspace inheritance) and rustls instead of native-tls,
 # matching the backend so the Docker image needs no OpenSSL. See README.md.
+# Also local for now: request retries (RetryPolicy), which add tokio and httpdate.
 [package]
 name = "trooptrack-api-client"
 version = "0.1.0"
@@ -13,3 +14,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
+tokio = { version = "1", features = ["time"] }
+httpdate = "1"
