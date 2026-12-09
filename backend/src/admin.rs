@@ -125,9 +125,16 @@ pub(crate) async fn nav_scope(State(st): State<AppState>, req: axum::extract::Re
 
 /// The side navigation of every signed-in page: the major areas of the admin, grouped. Without
 /// the scope (or the script, which only marks the current page) everything is offered.
+///
+/// The links sit in a `<details>` that is open by default, so with no script every link is
+/// visible. On a phone (the stylesheet's 700px breakpoint) an inline script closes it, leaving
+/// a "Menu" bar instead of a screenful of links above every page's content. The inline script
+/// carries an `id` on purpose: the escaping tests assert that a page never contains a bare
+/// `<script>`, so an injected tag still fails them.
 fn admin_nav() -> String {
     let f = NAV.try_with(|f| *f).unwrap_or(NavFlags { trooptrack: true, annual_fee: true });
-    let mut h = String::from("<nav class=\"side\" aria-label=\"Admin\"><a class=\"home\" href=\"/admin\">Overview</a>");
+    let mut h = String::from("<nav class=\"side\" aria-label=\"Admin\"><details class=\"menu\" open><summary>Menu</summary>\
+                  <div class=\"items\"><a class=\"home\" href=\"/admin\">Overview</a>");
     h += "<h2>Reports</h2><a href=\"/admin/orders\">Greenery orders</a>";
     if f.annual_fee {
         h += "<a href=\"/admin/annual-fees\">Annual fees</a>";
@@ -147,7 +154,9 @@ fn admin_nav() -> String {
     }
     h += "<h2>Security</h2><a href=\"/admin/account\">Passkeys &amp; sessions</a>\
           <a href=\"/admin/users\">Admins</a>\
-          <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\" class=\"btn-subtle\">Log out</button></form></nav>\
+          <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\" class=\"btn-subtle\">Log out</button></form></div></details></nav>\
+          <script id=\"nav-collapse\">(function(){var d=document.querySelector('nav.side details'),m=matchMedia('(max-width:700px)');\
+function f(){d.open=!m.matches}f();m.addEventListener('change',f)})();</script>\
           <script src=\"/admin/nav.js\" defer></script>";
     h
 }
