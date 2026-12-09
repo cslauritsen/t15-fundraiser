@@ -27,6 +27,7 @@
 //!                                 without a paid, linked annual fee, with invoice numbers.
 //!   POST /admin/invoices       -> record an invoice number for checked campouts, or clear one.
 //!   GET /admin/invoices.csv    -> the same report as CSV.
+//!   /admin/catalog, /admin/settings -> the shop catalog and settings (see `admin_catalog`).
 //!   GET /admin/scout-matching  -> link each annual fee row (`?year=`) to a TroopTrack member.
 //!   POST /admin/scout-matching -> one matching action (`action=`): link exact names, suggest
 //!                                 likely matches, accept/reject a suggestion, link, unlink.
@@ -68,6 +69,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/scout-matching", get(matching_page).post(matching_action))
         .merge(crate::admin_qbo::routes())
         .merge(crate::admin_export::routes())
+        .merge(crate::admin_catalog::routes())
 }
 
 /// True for a POST whose `Origin` is some other site. The session cookie is SameSite=Lax, which
@@ -119,7 +121,7 @@ tokio::task_local! {
 /// Middleware for the admin routes: makes the configured features visible to `admin_shell`
 /// for the duration of the request, without every page having to pass them along.
 pub(crate) async fn nav_scope(State(st): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let flags = NavFlags { trooptrack: st.trooptrack.is_some(), annual_fee: st.catalog.annual_fee.is_some() };
+    let flags = NavFlags { trooptrack: st.trooptrack.is_some(), annual_fee: st.catalog().annual_fee.is_some() };
     NAV.scope(flags, next.run(req)).await
 }
 
@@ -128,6 +130,7 @@ pub(crate) async fn nav_scope(State(st): State<AppState>, req: axum::extract::Re
 fn admin_nav() -> String {
     let f = NAV.try_with(|f| *f).unwrap_or(NavFlags { trooptrack: true, annual_fee: true });
     let mut h = String::from("<nav class=\"side\" aria-label=\"Admin\"><a class=\"home\" href=\"/admin\">Overview</a>");
+    h += "<h2>Shop</h2><a href=\"/admin/catalog\">Catalog items</a><a href=\"/admin/settings\">Shop settings</a>";
     h += "<h2>Reports</h2><a href=\"/admin/orders\">Greenery orders</a>";
     if f.annual_fee {
         h += "<a href=\"/admin/annual-fees\">Annual fees</a>";
@@ -194,14 +197,22 @@ pub(crate) fn plain_page(title: &str, body: &str) -> Response {
 async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -> Response {
     if let Some(AdminSession { email, display_name, .. }) = session {
         let now = (st.now)();
+        let catalog = st.catalog();
+        let setup = if catalog.is_configured() {
+            String::new()
+        } else {
+            "<p class=\"alert\">The shop is closed: no catalog yet. Fill in the <a href=\"/admin/settings\">shop settings</a>, \
+             then add items on the <a href=\"/admin/catalog\">catalog</a> page.</p>"
+                .to_string()
+        };
         let greenery = match st.db.call(|c| db::list_orders_for_export(c)).await {
-            Ok(rows) => greenery_summary_html(&rows, &st.catalog.closes_at, now > st.catalog.closes_at),
+            Ok(rows) => greenery_summary_html(&rows, &catalog.closes_at, now > catalog.closes_at),
             Err(e) => {
                 tracing::error!("admin: loading greenery summary failed: {e:#}");
                 "<h2>Greenery sale</h2><p class=\"alert\">Could not load the greenery sale summary.</p>".into()
             }
         };
-        let fees = match &st.catalog.annual_fee {
+        let fees = match &catalog.annual_fee {
             None => String::new(),
             Some(cfg) => {
                 let year = cfg.scouting_year.clone();
@@ -217,7 +228,7 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
         return private_page(
             "Admin",
             &format!(
-                "<h1>Overview</h1><p>Signed in as {} ({}).</p>{greenery}{fees}",
+                "<h1>Overview</h1><p>Signed in as {} ({}).</p>{setup}{greenery}{fees}",
                 html_escape(&email),
                 html_escape(&display_name),
             ),
@@ -313,7 +324,8 @@ async fn admin_export(State(st): State<AppState>, AdminSession { email, .. }: Ad
             return page(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not load orders.");
         }
     };
-    let item_ids: Vec<String> = st.catalog.view((st.now)()).items.into_iter().map(|i| i.id).collect();
+    // Every item, offered now or not, so columns don't come and go with the item windows.
+    let item_ids: Vec<String> = st.catalog().item_ids();
     let mut buf: Vec<u8> = Vec::new();
     if let Err(e) = export::write_csv(&rows, &item_ids, &mut buf) {
         tracing::error!("admin export: writing CSV failed: {e:#}");
@@ -345,7 +357,7 @@ async fn orders_page(State(st): State<AppState>, AdminSession { email, .. }: Adm
     };
     tracing::info!(email, rows = rows.len(), "admin viewed orders report");
     // Dates are shown in the offset the catalog's cutoff is written in, like the fee report.
-    let offset = *st.catalog.closes_at.offset();
+    let offset = *st.catalog().closes_at.offset();
     private_page("Orders", &orders_report_html(&rows, offset))
 }
 
@@ -501,7 +513,8 @@ struct FeeReport {
 }
 
 async fn annual_fees_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession, Query(q): Query<YearQuery>) -> Response {
-    let cfg = st.catalog.annual_fee.as_ref();
+    let catalog = st.catalog();
+    let cfg = catalog.annual_fee.as_ref();
     let requested = q.year().or_else(|| cfg.map(|c| c.scouting_year.clone()));
     let loaded = st
         .db
@@ -850,7 +863,7 @@ async fn render_trooptrack(st: &AppState, user_id: i64, error: Option<String>, v
     };
     let values = values.unwrap_or_else(|| {
         let (start, end) = st
-            .catalog
+            .catalog()
             .annual_fee
             .as_ref()
             .and_then(|c| trooptrack::scouting_year_range(&c.scouting_year))
@@ -864,7 +877,7 @@ async fn render_trooptrack(st: &AppState, user_id: i64, error: Option<String>, v
     });
     let job = st.trooptrack.as_ref().and_then(|c| c.jobs.current());
     let running = job.as_ref().is_some_and(|j| j.outcome.is_none());
-    let offset = st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset());
+    let offset = st.catalog().annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog().closes_at.offset());
     let view = TtView {
         configured: st.trooptrack.is_some(),
         error: error.as_deref(),
@@ -875,7 +888,7 @@ async fn render_trooptrack(st: &AppState, user_id: i64, error: Option<String>, v
         last: last.as_ref(),
         events: &events,
         unknown: &unknown,
-        campout_rate_cents: st.catalog.annual_fee.as_ref().and_then(|c| c.campout_rate_cents),
+        campout_rate_cents: st.catalog().annual_fee.as_ref().and_then(|c| c.campout_rate_cents),
         offset,
     };
     let resp = private_page("TroopTrack sync", &trooptrack_html(&view));
@@ -1045,11 +1058,11 @@ fn trooptrack_html(view: &TtView) -> String {
     h += &match campout_rate_cents {
         Some(c) => format!(
             "<p>Scouts who didn't pay the annual fee are billed {} per campout attended \
-             (<code>campout_rate_cents</code> in catalog.yaml).</p>",
+             (campout rate in the <a href=\"/admin/settings\">shop settings</a>).</p>",
             shared::format_cents(c)
         ),
-        None => "<p>No campout rate set: add <code>campout_rate_cents</code> to the <code>annual_fee</code> block \
-                 in catalog.yaml.</p>"
+        None => "<p>No campout rate set: set the campout rate under Annual camping fee in the \
+                 <a href=\"/admin/settings\">shop settings</a>.</p>"
             .to_string(),
     };
     if events.is_empty() {
@@ -1105,7 +1118,7 @@ struct MatchingForm {
 
 /// The configured scouting year, else the newest with fee rows.
 pub(crate) async fn default_fee_year(st: &AppState) -> String {
-    if let Some(c) = &st.catalog.annual_fee {
+    if let Some(c) = &st.catalog().annual_fee {
         return c.scouting_year.clone();
     }
     st.db.call(|c| db::annual_fee_years(c)).await.ok().and_then(|y| y.into_iter().next()).unwrap_or_default()
@@ -1439,7 +1452,7 @@ async fn members_page(State(st): State<AppState>, AdminSession { email, .. }: Ad
         }
     };
     tracing::info!(email, "admin viewed members");
-    let offset = st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset());
+    let offset = st.catalog().annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog().closes_at.offset());
     private_page("TroopTrack members", &members_html(&members, filters, offset))
 }
 
@@ -1594,7 +1607,7 @@ fn invoices_notice(code: &str) -> Option<(bool, String)> {
 
 /// The campout rate for `year`: the configured one, if `year` is the configured scouting year.
 pub(crate) fn campout_rate(st: &AppState, year: &str) -> Option<i64> {
-    st.catalog.annual_fee.as_ref().filter(|c| c.scouting_year == year).and_then(|c| c.campout_rate_cents)
+    st.catalog().annual_fee.as_ref().filter(|c| c.scouting_year == year).and_then(|c| c.campout_rate_cents)
 }
 
 async fn load_invoices(st: &AppState, year: &str) -> Result<Option<(Vec<db::BillableCampout>, i64, Vec<String>)>, anyhow::Error> {
@@ -1629,7 +1642,7 @@ async fn invoices_page(State(st): State<AppState>, AdminSession { email, .. }: A
         }
     };
     tracing::info!(email, year, rows = rows.len(), "admin viewed campout invoices");
-    let offset = st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset());
+    let offset = st.catalog().annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog().closes_at.offset());
     let notice = q.notice.as_deref().and_then(invoices_notice);
     private_page(
         "Campout invoices",
@@ -1766,10 +1779,10 @@ fn invoices_html(
         );
     }
     match rate {
-        Some(c) => h += &format!("<p>Rate: {} per campout (<code>campout_rate_cents</code> in catalog.yaml).</p>", shared::format_cents(c)),
+        Some(c) => h += &format!("<p>Rate: {} per campout (campout rate in the <a href=\"/admin/settings\">shop settings</a>).</p>", shared::format_cents(c)),
         None => {
-            h += "<p class=\"alert\">No campout rate for this year: set <code>campout_rate_cents</code> in the \
-                  <code>annual_fee</code> block of catalog.yaml. Amounts are left blank.</p>"
+            h += "<p class=\"alert\">No campout rate for this year: set the campout rate under Annual camping fee in the \
+                  <a href=\"/admin/settings\">shop settings</a>. Amounts are left blank.</p>"
         }
     }
 

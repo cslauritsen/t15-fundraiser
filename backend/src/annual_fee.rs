@@ -34,8 +34,8 @@ pub fn is_fee_session(session: &SessionInfo) -> bool {
     session.order_id.as_deref().is_some_and(|id| id.starts_with(PAYMENT_ID_PREFIX))
 }
 
-fn config(st: &AppState) -> Result<&AnnualFeeConfig, ApiError> {
-    st.catalog.annual_fee.as_ref().ok_or_else(ApiError::not_found)
+fn config(st: &AppState) -> Result<AnnualFeeConfig, ApiError> {
+    st.catalog().annual_fee.clone().ok_or_else(ApiError::not_found)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -194,8 +194,8 @@ pub async fn record_fee_payment(
     session: &SessionInfo,
 ) -> anyhow::Result<FeeInsertOutcome> {
     let now = ts((st.now)());
-    let fallback_year = st.catalog.annual_fee.as_ref().map(|f| f.scouting_year.as_str()).unwrap_or(UNKNOWN);
-    let (rows, problems, mismatch) = fee_rows_from_session(session, fallback_year, &now);
+    let fallback_year = st.catalog().annual_fee.as_ref().map(|f| f.scouting_year.clone()).unwrap_or_else(|| UNKNOWN.into());
+    let (rows, problems, mismatch) = fee_rows_from_session(session, &fallback_year, &now);
     let payment_id = rows[0].payment_id.clone();
     if !problems.is_empty() {
         tracing::error!(payment_id, session_id = session.id, ?problems, "fee session metadata malformed; recording as needs_review");

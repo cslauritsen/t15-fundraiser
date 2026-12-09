@@ -7,14 +7,14 @@ See `prompts/SPEC.md` for the full design.
 shared/     API types + validation used by both sides
 backend/    Axum server, SQLite, Stripe client, webhook, CSV export
 frontend/   Leptos SPA (built with trunk)
-catalog.yaml, static/images/   the items and their photos
+catalog.yaml, static/images/   the starting catalog (seeds an empty database) and the photos
 ```
 
 ## Set up
 
     cargo install trunk                       # once
     cp .env.example .env                      # fill in test-mode Stripe keys
-    ./target/debug/t15-fundraiser check-catalog   # validate catalog.yaml + images
+    ./target/debug/t15-fundraiser check-catalog   # validate catalog.yaml + images (the seed)
 
 ## Develop
 
@@ -55,7 +55,7 @@ Back up `DATABASE_PATH` (e.g. `sqlite3 data/fundraiser.db ".backup backup.db"`).
     docker run -d --name t15 -p 8080:8080 -v t15-data:/data --env-file .env \
       -e BASE_URL=https://example.org t15-fundraiser
 
-The image bundles the binary, the SPA, `catalog.yaml` and `static/`; paths and `BIND_ADDR` are
+The image bundles the binary, the SPA, `catalog.yaml` (the seed for an empty database) and `static/`; paths and `BIND_ADDR` are
 preset, so only `BASE_URL` and the Stripe keys are required. `BASE_URL` must be an https hostname
 (passkeys; see "Admin sign-in" below). The SQLite database lives on the `/data` volume. Other
 commands: `docker exec t15 t15-fundraiser export`. Put HTTPS in front (and set `TRUST_PROXY=1`).
@@ -103,7 +103,8 @@ restore from before an enrollment loses that enrollment.
     t15-fundraiser export        paid + needs_review orders as CSV on stdout
     t15-fundraiser export-annual-fees [--year 2026-2027]
                                  annual camping fee payments (one row per scout) as CSV on stdout
-    t15-fundraiser check-catalog validate catalog.yaml (incl. the annual_fee block), list items
+    t15-fundraiser check-catalog validate catalog.yaml (incl. the annual_fee block), list items;
+                                 the file only seeds an empty database (see "Catalog" below)
     t15-fundraiser invite-admin <email> [--name "Display Name"]
                                  print a single-use link that lets that person create a passkey
                                  and become an admin (see "Admin sign-in (passkeys)" below)
@@ -169,11 +170,52 @@ the whole flow (invite, enroll, recovery codes, sign-in, step-up, disabling an a
 virtual authenticator; the header comment says how to run it against a throwaway database. Run it after
 changing anything in `backend/src/auth/` or the admin pages' headers.
 
+## Catalog
+
+The catalog (items and shop settings) lives in the database and is edited by any admin, with
+changes live at once (no restart):
+
+- **`/admin/catalog`**: the items in display order with what each shows right now; add, edit
+  and delete items one at a time; import or download them as CSV; upload product photos.
+- **`/admin/settings`**: the greenery order cutoff (`closes_at`), delivery and shipping notes,
+  local ZIP prefixes and codes, the support contact, the annual camping fee and QuickBooks
+  invoice settings.
+
+Every change is checked against the whole catalog (the same rules as before) and is all or
+nothing: a refused change lists the problems and keeps what was typed.
+
+**First start.** When the database has no catalog yet, the server copies `catalog.yaml`
+(`CATALOG_PATH`) into it and logs that it did; from then on the file is ignored (the log says so
+at each start). Without the file and without a stored catalog the server still starts, with the
+shop closed, until `/admin/settings` is saved. `check-catalog` validates the file before that
+first start.
+
+**Item windows.** Each item has an optional *not before* and *not after*. The item is offered
+from *not before* through *not after*, inclusive; an empty value means no limit on that side, so
+an item with neither is always offered. A value is a date (`2026-11-01`, the whole day in the
+shop's time zone, which is the offset written in the order cutoff) or a time with an offset
+(`2026-11-01T09:00:00-04:00`). `/api/catalog` lists only the items offered at that moment and
+checkout refuses the others; the admin pages and the orders export include every item. To stop
+selling an item, set *not after* rather than deleting it.
+
+**CSV.** A header row and these columns, in any order: `id`, `name`, `description`, `price`
+(dollars, `35.00`; or `price_cents`), `fulfillment` (`scout_delivery` or `direct_ship`),
+`max_qty` (default 20), `image`, `image_alt`, `not_before`, `not_after`. `description`,
+`max_qty` and the two dates may be left out. *Add and update* changes the listed items and adds
+new ones; *Replace* makes the file the whole list, in its order. "Download CSV" writes the same
+format, so the simplest edit is download, change in a spreadsheet, import.
+
+**Images.** An item's `image` is a file name: a PNG, JPEG, GIF or WebP uploaded on
+`/admin/catalog` (stored in the database, so it survives a new container), or a file in
+`static/images/`; uploads win when both exist. Both are served at `/images/{name}`. An uploaded
+image cannot be deleted while an item uses it.
+
 ## Annual camping fee
 
 `/annual-fee` lets a parent pay the troop's annual camping fee for one or more scouts in a single
-Stripe Checkout. It isn't linked from the shop; share the URL directly. Configure it with a
-top-level block in `catalog.yaml` (remove the block to disable the page and its API):
+Stripe Checkout. It isn't linked from the shop; share the URL directly. Configure it under
+*Annual camping fee* on `/admin/settings` (untick it to disable the page and its API). In
+`catalog.yaml`, the seed for an empty database, it is this block:
 
 ```yaml
 annual_fee:
@@ -189,7 +231,7 @@ annual_fee:
 `closes_at` is separate from the greenery `closes_at`: after it the page says payments are closed
 and `POST /api/annual-fee/checkout` returns 409. Sessions started before the cutoff can still be
 paid, and webhooks are always processed. The offset written in `closes_at` is treated as the
-troop's local time zone for displayed dates. The server refuses to start if `closes_at` doesn't parse.
+troop's local time zone for displayed dates. Settings whose `closes_at` doesn't parse are refused.
 
 The cart lives only in the parent's browser (`localStorage`); nothing is stored until Stripe
 reports the payment, then one `annual_fees` row per scout is written (by the webhook, or by the
@@ -265,7 +307,7 @@ doesn't count as paid, and is labelled). It warns while paid fee rows are still 
 because those scouts would wrongly show up as unpaid. Inactive members are included and
 labelled; attendance alone decides billing.
 
-Amounts use `campout_rate_cents` from the `annual_fee` block in catalog.yaml (only for the
+Amounts use the campout rate from the annual fee settings (`/admin/settings`; only for the
 configured scouting year). After sending an invoice, type its number next to the scout, check
 the campouts it covers (all are checked) and record it; one invoice can cover several campouts.
 Each scout-campout keeps its invoice number, who recorded it, when, and the amount at the time.
@@ -281,8 +323,8 @@ silently creates a duplicate when a name differs, so the app never guesses: a ho
 exported only after the treasurer has confirmed which QBO customer it bills.
 
 **One-time setup**
-- In `catalog.yaml`, uncomment and fill `qbo_invoices:` (terms, invoice number prefix and first
-  number). `annual_fee.campout_rate_cents` is the amount per campout.
+- On `/admin/settings`, enable *QuickBooks invoices* and fill in the terms, invoice number prefix
+  and first number. The annual fee's campout rate is the amount per campout.
 - In QBO, turn on *Account and settings > Sales > Custom transaction numbers*, or QBO replaces
   the app's invoice numbers. The import does not work if sales tax is set up in the QBO company.
 - Run the manual check once (below) before the first real batch.

@@ -710,7 +710,7 @@ fn notice_for(code: &str) -> Option<(bool, String)> {
 }
 
 fn troop_offset(st: &AppState) -> FixedOffset {
-    st.catalog.annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog.closes_at.offset())
+    st.catalog().annual_fee.as_ref().map(|c| *c.closes_at.offset()).unwrap_or(*st.catalog().closes_at.offset())
 }
 
 struct PageData {
@@ -778,7 +778,8 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
     let esc = html_escape;
     let offset = troop_offset(st);
     let now = (st.now)();
-    let cfg = st.catalog.qbo_invoices.as_ref();
+    let catalog = st.catalog();
+    let cfg = catalog.qbo_invoices.as_ref();
     let warn = cfg.map(|c| c.snapshot_warn_days).unwrap_or(DEFAULT_WARN_DAYS);
     let mut h = format!("<h1>QuickBooks invoice export {}</h1>", esc(year));
     if years.len() > 1 {
@@ -796,8 +797,8 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
     let mut blockers: Vec<String> = Vec::new();
     if cfg.is_none() {
         blockers.push(
-            "No <code>qbo_invoices</code> block in catalog.yaml. Add, for example: <code>qbo_invoices: {terms: \"Due on receipt\", \
-             number_prefix: \"C\", first_number: 1001}</code>, then restart."
+            "No <code>qbo_invoices</code> block: turn on QuickBooks invoices in the <a href=\"/admin/settings\">shop settings</a> \
+             and set the payment terms."
                 .into(),
         );
     }
@@ -809,8 +810,8 @@ fn export_html(st: &AppState, year: &str, years: &[String], rate: Option<i64>, d
     }
     if rate.is_none() {
         blockers.push(
-            "No campout rate for this year: set <code>campout_rate_cents</code> in the <code>annual_fee</code> block of catalog.yaml \
-             (and view the configured scouting year)."
+            "No campout rate for this year: set the campout rate under Annual camping fee in the \
+             <a href=\"/admin/settings\">shop settings</a> (and view the configured scouting year)."
                 .into(),
         );
     }
@@ -1272,7 +1273,7 @@ async fn export_action(
             }
         }
         "generate" => {
-            let Some(cfg) = st.catalog.qbo_invoices.clone() else {
+            let Some(cfg) = st.catalog().qbo_invoices.clone() else {
                 tracing::warn!(email, year, "QBO export refused: no qbo_invoices config");
                 return back("refused");
             };

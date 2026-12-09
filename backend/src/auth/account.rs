@@ -124,7 +124,7 @@ fn users_redirect(code: &str) -> Response {
 // ---------------------------------------------------------------------------------------------
 
 fn offset(st: &AppState) -> FixedOffset {
-    *st.catalog.closes_at.offset()
+    *st.catalog().closes_at.offset()
 }
 
 /// A short, safe description of a stored user agent such as "Firefox on Linux". The raw text
