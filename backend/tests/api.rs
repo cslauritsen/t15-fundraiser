@@ -15,7 +15,7 @@ use std::time::Duration;
 use t15_fundraiser::{
     AppState,
     auth::{ceremony::Ceremony, session::SignInMethod, store},
-    catalog::Catalog,
+    catalog_store::CatalogStore,
     db::{self, Db},
     ratelimit::RateLimiter,
     router,
@@ -310,7 +310,7 @@ fn harness_full(catalog: &str, trooptrack: Option<trooptrack::TtConfig>) -> Harn
     let clock = Arc::new(AtomicI64::new(utc("2026-10-01T12:00:00Z").timestamp()));
     let c = clock.clone();
     let state = AppState {
-        catalog: Arc::new(Catalog::parse(catalog, |_| true).unwrap()),
+        catalog: CatalogStore::open(&db, Some(catalog), None, false).unwrap().0,
         db: db.clone(),
         provider: stripe.clone(),
         webhook_secret: Arc::new(SECRET.into()),
@@ -4700,6 +4700,230 @@ async fn an_unbillable_campout_owes_no_fee_and_no_surcharges_until_made_billable
     // Invoiced campouts cannot be marked unbillable behind the invoices' back.
     let (_, loc) = export_post(&h, "action=mark_unbillable&event_id=101", None).await;
     assert!(loc.ends_with("notice=unbillable-invoiced"), "{loc}");
+}
+
+// ---- Database-backed catalog (/admin/catalog, /admin/settings) ----------------------------------
+
+/// POST a urlencoded form as the signed-in admin; returns status, Location and body.
+async fn admin_form(h: &Harness, uri: &str, form: &str) -> (StatusCode, String, String) {
+    let b = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(h));
+    let resp = h.app.clone().oneshot(b.body(Body::from(form.to_string())).unwrap()).await.unwrap();
+    let status = resp.status();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, loc, text)
+}
+
+/// POST multipart fields (name, filename, bytes) as the signed-in admin.
+async fn admin_multipart(h: &Harness, uri: &str, fields: &[(&str, Option<&str>, &[u8])]) -> (StatusCode, String, String) {
+    let boundary = "XBOUNDARYX";
+    let mut body: Vec<u8> = Vec::new();
+    for (name, file, bytes) in fields {
+        let fname = file.map(|f| format!("; filename=\"{f}\"")).unwrap_or_default();
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"{fname}\r\n\r\n").as_bytes());
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let b = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .header("cookie", admin_cookie(h));
+    let resp = h.app.clone().oneshot(b.body(Body::from(body)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, loc, text)
+}
+
+async fn shop_ids(h: &Harness) -> Vec<String> {
+    let (_, cat) = send(h, Method::GET, "/api/catalog", None).await;
+    cat["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn items_are_offered_only_inside_their_window() {
+    // Harness clock: 2026-10-01T12:00:00Z. Dates are days at the shop's offset (-04:00).
+    let catalog = CATALOG
+        .replace("    max_qty: 5\n", "    max_qty: 5\n    not_before: 2026-10-02\n")
+        .replace("    image_alt: A boxed wreath\n", "    image_alt: A boxed wreath\n    not_after: \"2026-10-01T07:59:59-04:00\"\n");
+    let h = harness_with(&catalog);
+    // wreath starts tomorrow, box ended this morning.
+    assert!(shop_ids(&h).await.is_empty());
+    let (s, body) = send(&h, Method::POST, "/api/checkout", Some(order_body(wreaths(1)))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // 2026-10-02 starts at 04:00Z.
+    h.clock.store(utc("2026-10-02T03:59:59Z").timestamp(), Ordering::SeqCst);
+    assert!(shop_ids(&h).await.is_empty());
+    h.clock.store(utc("2026-10-02T04:00:00Z").timestamp(), Ordering::SeqCst);
+    assert_eq!(shop_ids(&h).await, ["wreath"]);
+    place(&h, wreaths(1)).await;
+
+    // The admin list shows every item with its status; the export still has a column for each.
+    let (_, _, html) = admin_get(&h, "/admin/catalog", true).await;
+    assert!(html.contains("from 2026-10-02") && html.contains("shown") && html.contains("ended"), "{html}");
+}
+
+#[tokio::test]
+async fn admin_adds_edits_and_deletes_items_with_validation() {
+    let h = harness();
+    let form = "id=syrup&name=Maple+Syrup&description=Sweet&price=%2415.00&fulfillment=scout_delivery&max_qty=&image=syrup.png\
+                &image_alt=A+bottle&not_before=&not_after=&position=1";
+    let (s, loc, _) = admin_form(&h, "/admin/catalog/new", form).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/catalog?notice=created:syrup"));
+    assert_eq!(shop_ids(&h).await, ["syrup", "wreath", "box"]);
+    let (_, cat) = send(&h, Method::GET, "/api/catalog", None).await;
+    assert_eq!((cat["items"][0]["price_cents"].as_i64(), cat["items"][0]["max_qty"].as_u64()), (Some(1500), Some(20)));
+
+    // Same id again, a bad price and an inverted window are refused, keeping what was typed.
+    let (s, _, html) = admin_form(&h, "/admin/catalog/new", form).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(html.contains("already exists") && html.contains("Maple Syrup"), "{html}");
+    let (s, _, html) = admin_form(&h, "/admin/catalog/new", &form.replace("%2415.00", "free")).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(html.contains("Price must be"), "{html}");
+    let edit = form.replace("not_before=", "not_before=2026-12-01").replace("not_after=", "not_after=2026-11-01");
+    let (s, _, html) = admin_form(&h, "/admin/catalog/item/syrup", &edit).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(html.contains("not_before is after not_after") && html.contains("Nothing was saved"), "{html}");
+
+    // A valid edit moves it to the end and hides it until November.
+    let edit = form.replace("not_before=", "not_before=2026-11-01").replace("position=1", "position=9");
+    let (s, loc, _) = admin_form(&h, "/admin/catalog/item/syrup", &edit).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/catalog?notice=saved:syrup"));
+    assert_eq!(shop_ids(&h).await, ["wreath", "box"]);
+    let (_, _, html) = admin_get(&h, "/admin/catalog/item/syrup", true).await;
+    assert!(html.contains("value=\"2026-11-01\"") && html.contains("value=\"15.00\"") && html.contains("value=\"3\""), "{html}");
+
+    // Delete needs the box checked.
+    let (s, _, _) = admin_form(&h, "/admin/catalog/item/syrup/delete", "").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = admin_form(&h, "/admin/catalog/item/syrup/delete", "confirm=1").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (s, _, _) = admin_get(&h, "/admin/catalog/item/syrup", true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Changes are stored, not just live: a restart reads them back.
+    let (store, _) = t15_fundraiser::catalog_store::CatalogStore::open(&h.db, None, None, false).unwrap();
+    assert_eq!(store.get().item_ids(), ["wreath", "box"]);
+}
+
+#[tokio::test]
+async fn catalog_pages_need_a_session_and_a_same_origin_post() {
+    let h = harness();
+    for uri in ["/admin/catalog", "/admin/catalog/new", "/admin/catalog/items.csv", "/admin/settings"] {
+        let (s, headers, _) = admin_get(&h, uri, false).await;
+        assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"), "{uri}");
+    }
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/settings")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", admin_cookie(&h))
+        .header("origin", "https://evil.example")
+        .body(Body::from("closes_at=2030-01-01T00:00:00Z"))
+        .unwrap();
+    assert_eq!(h.app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn catalog_csv_downloads_and_imports() {
+    let h = harness();
+    let (s, _, csv) = admin_get(&h, "/admin/catalog/items.csv", true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(csv.starts_with("\u{feff}id,name,description,price,fulfillment,max_qty,image,image_alt,not_before,not_after"), "{csv}");
+    assert!(csv.contains("wreath,Wreath,,35.00,scout_delivery,5,wreath.jpg,A wreath,,"), "{csv}");
+
+    // Merge: update one, add one; the rest stays.
+    let file = "id,name,price,fulfillment,image,image_alt,not_after\nbox,Big Box,60,direct_ship,box.jpg,A box,\ngarland,Garland,45.00,scout_delivery,g.jpg,Garland,2026-09-30\n";
+    let (s, loc, _) = admin_multipart(&h, "/admin/catalog/import", &[("file", Some("items.csv"), file.as_bytes()), ("mode", None, b"merge")]).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/catalog?notice=imported:1:1:0"));
+    assert_eq!(shop_ids(&h).await, ["wreath", "box"]); // garland's window is over
+    let (_, cat) = send(&h, Method::GET, "/api/catalog", None).await;
+    assert_eq!(cat["items"][1]["price_cents"], 6000);
+    let (_, _, html) = admin_get(&h, &loc, true).await;
+    assert!(html.contains("Imported: 1 added, 1 updated, 0 removed."), "{html}");
+
+    // A bad row refuses the whole file.
+    let bad = format!("{file}oops,,1,direct_ship,x.jpg,X,\n");
+    let (s, _, html) = admin_multipart(&h, "/admin/catalog/import", &[("file", Some("items.csv"), bad.as_bytes())]).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(html.contains("name is empty"), "{html}");
+
+    // Replace: the file is the whole list.
+    let (s, loc, _) = admin_multipart(&h, "/admin/catalog/import", &[("file", Some("items.csv"), file.as_bytes()), ("mode", None, b"replace")]).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/catalog?notice=imported:0:2:1"));
+    assert_eq!(shop_ids(&h).await, ["box"]);
+}
+
+#[tokio::test]
+async fn shop_settings_are_edited_in_the_admin() {
+    let h = harness();
+    let (_, _, html) = admin_get(&h, "/admin/settings", true).await;
+    assert!(html.contains("value=\"2026-10-30T23:59:59-04:00\"") && html.contains("value=\"441\"") && html.contains("value=\"50.00\""), "{html}");
+
+    // Moving the cutoff earlier closes the shop at once; turning off the fee hides its page.
+    let form = "closes_at=2026-09-30T23:59:59-04:00&delivery_note=Soon&shipping_note=&support_email=help%40example.org\
+                &support_phone=216-555-0100&local_zip_prefixes=441%2C+440&local_zips=";
+    let (s, loc, _) = admin_form(&h, "/admin/settings", form).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/settings?notice=settings"));
+    let (_, cat) = send(&h, Method::GET, "/api/catalog", None).await;
+    assert_eq!((cat["open"].as_bool(), cat["delivery_note"].as_str()), (Some(false), Some("Soon")));
+    assert_eq!(cat["local_zip_prefixes"], json!(["441", "440"]));
+    assert_eq!(cat["support"]["email"], "help@example.org");
+    let (s, _) = send(&h, Method::GET, "/api/annual-fee", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Turning it back on with a bad amount is refused and keeps what was typed.
+    let fee = "&fee_enabled=1&fee_scouting_year=2027-2028&fee_amount=lots&fee_closes_at=2027-10-31T23:59:59-04:00&fee_max_scouts=4";
+    let (s, _, html) = admin_form(&h, "/admin/settings", &format!("{form}{fee}")).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(html.contains("Annual fee amount must be") && html.contains("value=\"2027-2028\""), "{html}");
+    let (s, _, _) = admin_form(&h, "/admin/settings", &format!("{form}{}", fee.replace("lots", "75"))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (_, info) = send(&h, Method::GET, "/api/annual-fee", None).await;
+    assert_eq!((info["amount_cents"].as_i64(), info["max_scouts"].as_u64()), (Some(7500), Some(4)));
+
+    // Removing every ZIP while scout-delivered items exist is refused.
+    let (s, _, html) = admin_form(&h, "/admin/settings", &form.replace("441%2C+440", "")).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(html.contains("no local_zip_prefixes"), "{html}");
+}
+
+#[tokio::test]
+async fn uploaded_images_are_served_and_protected_while_in_use() {
+    let h = harness();
+    let png = b"\x89PNG\r\n\x1a\nnot really";
+    let (s, loc, _) = admin_multipart(&h, "/admin/catalog/images", &[("file", Some("C:\\photos\\Syrup.png"), png), ("name", None, b"")]).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/catalog?notice=image:Syrup.png"));
+    let resp = h.app.clone().oneshot(Request::get("/images/Syrup.png").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "image/png");
+    assert_eq!(resp.into_body().collect().await.unwrap().to_bytes().as_ref(), png);
+    let resp = h.app.clone().oneshot(Request::get("/images/nope.png").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Not an image, or a bad name.
+    let (s, _, html) = admin_multipart(&h, "/admin/catalog/images", &[("file", Some("x.png"), b"<svg/>")]).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(html.contains("not a PNG"), "{html}");
+    let (s, _, _) = admin_multipart(&h, "/admin/catalog/images", &[("file", Some("x.png"), png), ("name", None, b"x.svg")]).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // In use: cannot be deleted until the item stops using it.
+    let item = "name=Wreath&price=35&fulfillment=scout_delivery&max_qty=5&image=Syrup.png&image_alt=A+wreath";
+    assert_eq!(admin_form(&h, "/admin/catalog/item/wreath", item).await.0, StatusCode::SEE_OTHER);
+    let (s, _, html) = admin_form(&h, "/admin/catalog/images/delete", "name=Syrup.png").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(html.contains("used by wreath"), "{html}");
+    assert_eq!(admin_form(&h, "/admin/catalog/item/wreath", &item.replace("Syrup.png", "wreath.jpg")).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(admin_form(&h, "/admin/catalog/images/delete", "name=Syrup.png").await.0, StatusCode::SEE_OTHER);
 }
 
 // ---- phone layout ----

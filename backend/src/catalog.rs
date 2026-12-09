@@ -1,6 +1,17 @@
+//! The shop catalog: shop-wide settings plus the items, validated together.
+//!
+//! The catalog lives in the database (`catalog_store`) and is edited at /admin/catalog and
+//! /admin/settings. `catalog.yaml` is only read to seed an empty database, and by
+//! `t15-fundraiser check-catalog`.
+//!
+//! Each item may have a `not_before` and a `not_after`: it is offered from `not_before` through
+//! `not_after`, inclusive. A missing (empty) bound means no limit on that side, so an item with
+//! neither is always offered. A bound is a date (`YYYY-MM-DD`, the whole day in the shop's time
+//! zone, which is the offset of `closes_at`) or an RFC 3339 time with an offset.
+
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, FixedOffset, Utc};
-use serde::Deserialize;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use shared::{AnnualFeeInfo, CatalogItem, CatalogResponse, Fulfillment, Support};
 use std::path::Path;
 
@@ -11,6 +22,7 @@ fn key_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde::d
 const ADMINS_REMOVED: &str = "catalog.yaml: `admins` is no longer supported. Admins now sign in with passkeys and are managed at \
 /admin/users. Remove the `admins:` key. To create the first admin, run `t15-fundraiser invite-admin <email>`.";
 
+/// catalog.yaml: the settings and the items in one file.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCatalog {
@@ -21,62 +33,85 @@ struct RawCatalog {
     shipping_note: String,
     #[serde(default)]
     support: Support,
-    fulfillment: RawFulfillment,
+    fulfillment: FulfillmentSettings,
+    #[serde(default)]
     items: Vec<RawItem>,
     /// Recognised only to be rejected with a helpful message (admins moved to the database).
     /// The wrapper makes `admins:` with no value distinguishable from the key being absent.
     #[serde(default, deserialize_with = "key_present")]
     admins: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    annual_fee: Option<AnnualFeeSettings>,
+    #[serde(default)]
+    qbo_invoices: Option<QboInvoicesSettings>,
+}
+
+/// Everything shop-wide: what catalog.yaml holds apart from the items. Stored as JSON in the
+/// database and edited at /admin/settings. Unvalidated; [`Catalog::build`] checks it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// Greenery orders are rejected after this moment (RFC 3339 with an offset). Its offset is
+    /// also the shop's time zone for dates.
+    pub closes_at: String,
+    #[serde(default)]
+    pub delivery_note: String,
+    #[serde(default)]
+    pub shipping_note: String,
+    #[serde(default)]
+    pub support: Support,
+    pub fulfillment: FulfillmentSettings,
     /// Annual camping fee page; the feature is disabled when absent.
     #[serde(default)]
-    annual_fee: Option<RawAnnualFee>,
+    pub annual_fee: Option<AnnualFeeSettings>,
     /// QuickBooks invoice CSV export; the feature is disabled when absent.
     #[serde(default)]
-    qbo_invoices: Option<RawQboInvoices>,
+    pub qbo_invoices: Option<QboInvoicesSettings>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawQboInvoices {
-    terms: String,
+pub struct FulfillmentSettings {
+    /// A delivery ZIP is local if it starts with any prefix or exactly matches an entry of `local_zips`.
     #[serde(default)]
-    number_prefix: String,
-    #[serde(default = "default_first_number")]
-    first_number: i64,
+    pub local_zip_prefixes: Vec<String>,
     #[serde(default)]
-    note_to_customer: String,
-    #[serde(default = "default_snapshot_warn_days")]
-    snapshot_warn_days: i64,
+    pub local_zips: Vec<String>,
 }
 
-fn default_first_number() -> i64 {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QboInvoicesSettings {
+    pub terms: String,
+    #[serde(default)]
+    pub number_prefix: String,
+    #[serde(default = "default_first_number")]
+    pub first_number: i64,
+    #[serde(default)]
+    pub note_to_customer: String,
+    #[serde(default = "default_snapshot_warn_days")]
+    pub snapshot_warn_days: i64,
+}
+
+pub fn default_first_number() -> i64 {
     1
 }
 
-fn default_snapshot_warn_days() -> i64 {
+pub fn default_snapshot_warn_days() -> i64 {
     7
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawAnnualFee {
-    scouting_year: String,
-    amount_cents: i64,
-    closes_at: String,
-    max_scouts: u32,
+pub struct AnnualFeeSettings {
+    pub scouting_year: String,
+    pub amount_cents: i64,
+    pub closes_at: String,
+    pub max_scouts: u32,
     #[serde(default)]
-    note: Option<String>,
+    pub note: Option<String>,
     #[serde(default)]
-    campout_rate_cents: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFulfillment {
-    #[serde(default)]
-    local_zip_prefixes: Vec<String>,
-    #[serde(default)]
-    local_zips: Vec<String>,
+    pub campout_rate_cents: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -91,11 +126,138 @@ struct RawItem {
     max_qty: Option<u32>,
     image: String,
     image_alt: String,
+    #[serde(default)]
+    not_before: Option<String>,
+    #[serde(default)]
+    not_after: Option<String>,
 }
 
-const DEFAULT_MAX_QTY: u32 = 20;
+pub const DEFAULT_MAX_QTY: u32 = 20;
 /// Stripe metadata allows 50 keys; each scout takes one, so keep well clear.
 const MAX_FEE_SCOUTS: u32 = 10;
+
+/// One catalog item as stored (and as edited). Unvalidated; [`Catalog::build`] checks it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemRecord {
+    /// Lowercase letters, digits and '-'; usually the vendor item number.
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// All-in (shipping and any tax included).
+    pub price_cents: i64,
+    pub fulfillment: Fulfillment,
+    pub max_qty: u32,
+    /// A plain filename, served at `/images/{image}` (uploaded, or in `static/images/`).
+    pub image: String,
+    pub image_alt: String,
+    /// First moment the item is offered; `None` means no lower limit. See the module docs.
+    pub not_before: Option<String>,
+    /// Last moment the item is offered; `None` means no upper limit.
+    pub not_after: Option<String>,
+}
+
+/// Trims, and turns an empty value into `None`.
+pub fn blank_to_none(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+impl From<RawItem> for ItemRecord {
+    fn from(it: RawItem) -> Self {
+        ItemRecord {
+            id: it.id,
+            name: it.name,
+            description: it.description,
+            price_cents: it.price_cents,
+            fulfillment: it.fulfillment,
+            max_qty: it.max_qty.unwrap_or(DEFAULT_MAX_QTY),
+            image: it.image,
+            image_alt: it.image_alt,
+            not_before: blank_to_none(it.not_before),
+            not_after: blank_to_none(it.not_after),
+        }
+    }
+}
+
+/// A visibility bound: `YYYY-MM-DD` (the start of that day, or its last second when `end_of_day`,
+/// at `offset`) or an RFC 3339 time with an offset.
+pub fn parse_bound(s: &str, offset: FixedOffset, end_of_day: bool) -> Result<DateTime<FixedOffset>, String> {
+    let s = s.trim();
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        let t = if end_of_day { NaiveTime::from_hms_opt(23, 59, 59).expect("valid time") } else { NaiveTime::MIN };
+        return offset.from_local_datetime(&d.and_time(t)).single().ok_or_else(|| format!("{s:?} is not a usable date"));
+    }
+    DateTime::parse_from_rfc3339(s)
+        .map_err(|_| format!("{s:?} must be a date (YYYY-MM-DD) or a time like 2026-11-01T09:00:00-04:00"))
+}
+
+/// Where an item stands at a given moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemStatus {
+    /// Before its `not_before`.
+    Upcoming,
+    /// Offered.
+    Shown,
+    /// After its `not_after`.
+    Ended,
+}
+
+impl ItemStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ItemStatus::Upcoming => "upcoming",
+            ItemStatus::Shown => "shown",
+            ItemStatus::Ended => "ended",
+        }
+    }
+}
+
+/// A validated item with its visibility window resolved.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub record: ItemRecord,
+    pub not_before: Option<DateTime<FixedOffset>>,
+    pub not_after: Option<DateTime<FixedOffset>>,
+}
+
+impl Item {
+    pub fn status(&self, now: DateTime<Utc>) -> ItemStatus {
+        if self.not_before.is_some_and(|t| now < t) {
+            ItemStatus::Upcoming
+        } else if self.not_after.is_some_and(|t| now > t) {
+            ItemStatus::Ended
+        } else {
+            ItemStatus::Shown
+        }
+    }
+
+    pub fn is_shown(&self, now: DateTime<Utc>) -> bool {
+        self.status(now) == ItemStatus::Shown
+    }
+
+    fn view(&self) -> CatalogItem {
+        let r = &self.record;
+        CatalogItem {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            description: r.description.clone(),
+            price_cents: r.price_cents,
+            fulfillment: r.fulfillment,
+            max_qty: r.max_qty,
+            image_url: format!("/images/{}", r.image),
+            image_alt: r.image_alt.clone(),
+        }
+    }
+}
+
+/// An item id: lowercase letters, digits and '-'.
+pub fn valid_item_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// An image name: a plain filename (no directories, not hidden).
+pub fn valid_image_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..") && !name.starts_with('.')
+}
 
 /// The validated `annual_fee` block. Its `closes_at` is independent of the greenery cutoff.
 #[derive(Debug, Clone)]
@@ -127,7 +289,7 @@ impl AnnualFeeConfig {
         }
     }
 
-    fn parse(raw: RawAnnualFee, problems: &mut Vec<String>) -> Option<Self> {
+    fn parse(raw: &AnnualFeeSettings, problems: &mut Vec<String>) -> Option<Self> {
         let n = problems.len();
         let year = raw.scouting_year.trim().to_string();
         if !(1..=20).contains(&year.chars().count()) || year.chars().any(char::is_control) {
@@ -142,12 +304,12 @@ impl AnnualFeeConfig {
         if raw.campout_rate_cents.is_some_and(|c| c <= 0) {
             problems.push("annual_fee.campout_rate_cents must be > 0 when set".into());
         }
-        let closes_at = DateTime::parse_from_rfc3339(&raw.closes_at)
+        let closes_at = DateTime::parse_from_rfc3339(raw.closes_at.trim())
             .map_err(|e| {
                 problems.push(format!("annual_fee.closes_at {:?} is not RFC 3339 with an offset: {e}", raw.closes_at))
             })
             .ok();
-        let note = raw.note.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        let note = raw.note.as_ref().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         (problems.len() == n).then(|| AnnualFeeConfig {
             scouting_year: year,
             amount_cents: raw.amount_cents,
@@ -179,7 +341,7 @@ pub struct QboInvoicesConfig {
 }
 
 impl QboInvoicesConfig {
-    fn parse(raw: RawQboInvoices, problems: &mut Vec<String>) -> Option<Self> {
+    fn parse(raw: &QboInvoicesSettings, problems: &mut Vec<String>) -> Option<Self> {
         let n = problems.len();
         let terms = raw.terms.trim().to_string();
         if terms.is_empty() || terms.chars().any(char::is_control) {
@@ -208,7 +370,7 @@ impl QboInvoicesConfig {
         }
         (problems.len() == n).then(|| QboInvoicesConfig {
             terms,
-            number_prefix: raw.number_prefix,
+            number_prefix: raw.number_prefix.clone(),
             first_number: raw.first_number,
             note_to_customer: raw.note_to_customer.trim().to_string(),
             snapshot_warn_days: raw.snapshot_warn_days,
@@ -216,13 +378,41 @@ impl QboInvoicesConfig {
     }
 }
 
-/// Immutable, validated catalog. Loaded once at startup.
+/// Turns a list of problems into the error `Catalog::parse` and the CLI report.
+pub fn problems_error(problems: &[String]) -> anyhow::Error {
+    anyhow::anyhow!("{} problem(s):\n  - {}", problems.len(), problems.join("\n  - "))
+}
+
+/// Parses catalog.yaml into settings and items, without validating them.
+pub fn parse_yaml(yaml: &str) -> Result<(Settings, Vec<ItemRecord>)> {
+    let raw: RawCatalog = serde_yaml::from_str(yaml).context("parsing YAML")?;
+    if raw.admins.is_some() {
+        bail!(ADMINS_REMOVED);
+    }
+    let settings = Settings {
+        closes_at: raw.closes_at,
+        delivery_note: raw.delivery_note,
+        shipping_note: raw.shipping_note,
+        support: raw.support,
+        fulfillment: raw.fulfillment,
+        annual_fee: raw.annual_fee,
+        qbo_invoices: raw.qbo_invoices,
+    };
+    Ok((settings, raw.items.into_iter().map(ItemRecord::from).collect()))
+}
+
+/// Validated catalog: an immutable snapshot. An edit builds a new one (`catalog_store`).
 #[derive(Debug)]
 pub struct Catalog {
+    /// `None` until the shop settings are saved for the first time; the shop is then closed.
+    pub settings: Option<Settings>,
     pub closes_at: DateTime<FixedOffset>,
-    view: CatalogResponse,
+    /// Every item in display order, including those not currently offered.
+    pub items: Vec<Item>,
     pub annual_fee: Option<AnnualFeeConfig>,
     pub qbo_invoices: Option<QboInvoicesConfig>,
+    /// The public view without items or `open`.
+    base: CatalogResponse,
 }
 
 impl Catalog {
@@ -235,44 +425,72 @@ impl Catalog {
             .with_context(|| format!("invalid catalog {}", path.display()))
     }
 
+    /// Parse and validate catalog.yaml.
     pub fn parse(yaml: &str, image_exists: impl Fn(&str) -> bool) -> Result<Self> {
-        let raw: RawCatalog = serde_yaml::from_str(yaml).context("parsing YAML")?;
-        if raw.admins.is_some() {
-            bail!(ADMINS_REMOVED);
+        let (settings, items) = parse_yaml(yaml)?;
+        Self::build(settings, items, image_exists).map_err(|p| problems_error(&p))
+    }
+
+    /// No settings yet: the shop is closed and offers nothing until /admin/settings is saved.
+    pub fn unconfigured() -> Self {
+        let epoch = DateTime::<Utc>::UNIX_EPOCH.fixed_offset();
+        Catalog {
+            settings: None,
+            closes_at: epoch,
+            items: Vec::new(),
+            annual_fee: None,
+            qbo_invoices: None,
+            base: CatalogResponse {
+                open: false,
+                closes_at: epoch.to_rfc3339(),
+                delivery_note: String::new(),
+                shipping_note: String::new(),
+                local_zip_prefixes: Vec::new(),
+                local_zips: Vec::new(),
+                support: Support::default(),
+                items: Vec::new(),
+            },
         }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// Validates settings and items together, reporting every problem at once.
+    pub fn build(settings: Settings, items: Vec<ItemRecord>, image_exists: impl Fn(&str) -> bool) -> Result<Self, Vec<String>> {
         let mut problems: Vec<String> = Vec::new();
 
-        let closes_at = match DateTime::parse_from_rfc3339(&raw.closes_at) {
+        let closes_at = match DateTime::parse_from_rfc3339(settings.closes_at.trim()) {
             Ok(t) => Some(t),
             Err(e) => {
-                problems.push(format!("closes_at {:?} is not RFC 3339 with an offset: {e}", raw.closes_at));
+                problems.push(format!("closes_at {:?} is not RFC 3339 with an offset: {e}", settings.closes_at));
                 None
             }
         };
+        // Dates in item windows are days in the shop's time zone.
+        let offset = closes_at.map(|t| *t.offset()).unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC"));
 
-        for p in &raw.fulfillment.local_zip_prefixes {
+        for p in &settings.fulfillment.local_zip_prefixes {
             if p.is_empty() || p.len() > 5 || !p.chars().all(|c| c.is_ascii_digit()) {
                 problems.push(format!("local_zip_prefixes entry {p:?} must be 1-5 digits"));
             }
         }
-        for z in &raw.fulfillment.local_zips {
+        for z in &settings.fulfillment.local_zips {
             if z.len() != 5 || !z.chars().all(|c| c.is_ascii_digit()) {
                 problems.push(format!("local_zips entry {z:?} must be exactly 5 digits"));
             }
         }
-        let has_delivery = raw.items.iter().any(|i| i.fulfillment == Fulfillment::ScoutDelivery);
-        if has_delivery && raw.fulfillment.local_zip_prefixes.is_empty() && raw.fulfillment.local_zips.is_empty() {
+        let has_delivery = items.iter().any(|i| i.fulfillment == Fulfillment::ScoutDelivery);
+        if has_delivery && settings.fulfillment.local_zip_prefixes.is_empty() && settings.fulfillment.local_zips.is_empty() {
             problems.push("scout_delivery items exist but no local_zip_prefixes or local_zips are configured".into());
         }
 
-        if raw.items.is_empty() {
-            problems.push("items must not be empty".into());
-        }
         let mut seen = std::collections::HashSet::new();
-        let mut items = Vec::new();
-        for it in &raw.items {
+        let mut validated = Vec::new();
+        for it in items {
             let who = format!("item {:?}", it.id);
-            if it.id.is_empty() || !it.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+            if !valid_item_id(&it.id) {
                 problems.push(format!("{who}: id must be lowercase letters, digits and '-'"));
             }
             if !seen.insert(it.id.clone()) {
@@ -284,62 +502,73 @@ impl Catalog {
             if it.price_cents <= 0 {
                 problems.push(format!("{who}: price_cents must be > 0"));
             }
-            let max_qty = it.max_qty.unwrap_or(DEFAULT_MAX_QTY);
-            if !(1..=100).contains(&max_qty) {
+            if !(1..=100).contains(&it.max_qty) {
                 problems.push(format!("{who}: max_qty must be 1-100"));
             }
-            if it.image.is_empty() || it.image.contains('/') || it.image.contains("..") || it.image.starts_with('.') {
-                problems.push(format!("{who}: image must be a plain filename in static/images/"));
+            if !valid_image_name(&it.image) {
+                problems.push(format!("{who}: image must be a plain filename"));
             } else if !image_exists(&it.image) {
-                problems.push(format!("{who}: image file {:?} not found in static/images/", it.image));
+                problems.push(format!("{who}: image file {:?} not found (upload it, or add it to static/images/)", it.image));
             }
             if it.image_alt.trim().is_empty() {
                 problems.push(format!("{who}: image_alt is required"));
             }
-            items.push(CatalogItem {
-                id: it.id.clone(),
-                name: it.name.clone(),
-                description: it.description.clone(),
-                price_cents: it.price_cents,
-                fulfillment: it.fulfillment,
-                max_qty,
-                image_url: format!("/images/{}", it.image),
-                image_alt: it.image_alt.clone(),
-            });
+            let mut bound = |field: &str, v: &Option<String>, end_of_day: bool| {
+                v.as_deref().and_then(|s| {
+                    parse_bound(s, offset, end_of_day).map_err(|e| problems.push(format!("{who}: {field} {e}"))).ok()
+                })
+            };
+            let not_before = bound("not_before", &it.not_before, false);
+            let not_after = bound("not_after", &it.not_after, true);
+            if let (Some(a), Some(b)) = (not_before, not_after)
+                && a > b
+            {
+                problems.push(format!("{who}: not_before is after not_after"));
+            }
+            validated.push(Item { record: it, not_before, not_after });
         }
 
-        let annual_fee = raw.annual_fee.and_then(|f| AnnualFeeConfig::parse(f, &mut problems));
-
-        let qbo_invoices = raw.qbo_invoices.and_then(|q| QboInvoicesConfig::parse(q, &mut problems));
+        let annual_fee = settings.annual_fee.as_ref().and_then(|f| AnnualFeeConfig::parse(f, &mut problems));
+        let qbo_invoices = settings.qbo_invoices.as_ref().and_then(|q| QboInvoicesConfig::parse(q, &mut problems));
 
         if !problems.is_empty() {
-            bail!("{} problem(s):\n  - {}", problems.len(), problems.join("\n  - "));
+            return Err(problems);
         }
         let closes_at = closes_at.expect("checked above");
-        Ok(Catalog {
-            closes_at,
-            annual_fee,
-            qbo_invoices,
-            view: CatalogResponse {
-                open: true,
-                closes_at: closes_at.to_rfc3339(),
-                delivery_note: raw.delivery_note,
-                shipping_note: raw.shipping_note,
-                local_zip_prefixes: raw.fulfillment.local_zip_prefixes,
-                local_zips: raw.fulfillment.local_zips,
-                support: raw.support,
-                items,
-            },
-        })
+        let base = CatalogResponse {
+            open: true,
+            closes_at: closes_at.to_rfc3339(),
+            delivery_note: settings.delivery_note.clone(),
+            shipping_note: settings.shipping_note.clone(),
+            local_zip_prefixes: settings.fulfillment.local_zip_prefixes.clone(),
+            local_zips: settings.fulfillment.local_zips.clone(),
+            support: settings.support.clone(),
+            items: Vec::new(),
+        };
+        Ok(Catalog { settings: Some(settings), closes_at, items: validated, annual_fee, qbo_invoices, base })
     }
 
     pub fn is_open(&self, now: DateTime<Utc>) -> bool {
-        now <= self.closes_at
+        self.is_configured() && now <= self.closes_at
     }
 
-    /// The public view, with `open` set for the given time.
+    /// The public view at `now`: `open` set, and only the items offered at `now`.
     pub fn view(&self, now: DateTime<Utc>) -> CatalogResponse {
-        CatalogResponse { open: self.is_open(now), ..self.view.clone() }
+        CatalogResponse {
+            open: self.is_open(now),
+            items: self.items.iter().filter(|i| i.is_shown(now)).map(Item::view).collect(),
+            ..self.base.clone()
+        }
+    }
+
+    /// Every item id in display order, offered now or not (export column order).
+    pub fn item_ids(&self) -> Vec<String> {
+        self.items.iter().map(|i| i.record.id.clone()).collect()
+    }
+
+    /// The records, in display order, for editing.
+    pub fn item_records(&self) -> Vec<ItemRecord> {
+        self.items.iter().map(|i| i.record.clone()).collect()
     }
 }
 
@@ -526,5 +755,56 @@ qbo_invoices:
     fn duplicate_ids_rejected() {
         let two = format!("{GOOD}  - id: wreath\n    name: W2\n    price_cents: 1\n    fulfillment: direct_ship\n    image: a.jpg\n    image_alt: a\n");
         assert!(Catalog::parse(&two, |_| true).unwrap_err().to_string().contains("duplicate id"));
+    }
+
+    #[test]
+    fn item_windows_are_inclusive_and_either_bound_is_optional() {
+        let yaml = GOOD.replace("    image_alt: A wreath\n", "    image_alt: A wreath\n    not_before: 2026-11-01\n    not_after: \"\"\n");
+        let c = Catalog::parse(&yaml, |_| true).unwrap();
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let it = &c.items[0];
+        // An empty not_after is no limit; the date is the whole day at closes_at's offset (-04:00).
+        assert_eq!(it.record.not_after, None);
+        assert_eq!(it.status(at("2026-10-31T23:59:59-04:00")), ItemStatus::Upcoming);
+        assert_eq!(it.status(at("2026-11-01T00:00:00-04:00")), ItemStatus::Shown);
+        assert_eq!(it.status(at("2099-01-01T00:00:00Z")), ItemStatus::Shown);
+        assert!(c.view(at("2026-10-31T12:00:00Z")).items.is_empty());
+        assert_eq!(c.item_ids(), ["wreath"]);
+
+        let until = GOOD.replace("    image_alt: A wreath\n", "    image_alt: A wreath\n    not_after: 2026-11-01\n");
+        let it = &Catalog::parse(&until, |_| true).unwrap().items[0];
+        assert_eq!(it.status(at("1999-01-01T00:00:00Z")), ItemStatus::Shown);
+        assert_eq!(it.status(at("2026-11-01T23:59:59-04:00")), ItemStatus::Shown);
+        assert_eq!(it.status(at("2026-11-02T00:00:00-04:00")), ItemStatus::Ended);
+
+        let exact = GOOD.replace("    image_alt: A wreath\n", "    image_alt: A wreath\n    not_before: \"2026-11-01T09:30:00-05:00\"\n");
+        let it = &Catalog::parse(&exact, |_| true).unwrap().items[0];
+        assert_eq!(it.status(at("2026-11-01T14:29:59Z")), ItemStatus::Upcoming);
+        assert_eq!(it.status(at("2026-11-01T14:30:00Z")), ItemStatus::Shown);
+    }
+
+    #[test]
+    fn bad_item_windows_are_rejected() {
+        let both = |a: &str, b: &str| GOOD.replace("    image_alt: A wreath\n", &format!("    image_alt: A wreath\n    not_before: \"{a}\"\n    not_after: \"{b}\"\n"));
+        let err = format!("{:#}", Catalog::parse(&both("2026-12-01", "2026-11-01"), |_| true).unwrap_err());
+        assert!(err.contains("not_before is after not_after"), "{err}");
+        let err = format!("{:#}", Catalog::parse(&both("next week", "2026-13-01"), |_| true).unwrap_err());
+        assert!(err.contains("not_before \"next week\"") && err.contains("not_after \"2026-13-01\""), "{err}");
+        // The same day for both is one whole day.
+        assert!(Catalog::parse(&both("2026-11-01", "2026-11-01"), |_| true).is_ok());
+    }
+
+    #[test]
+    fn unconfigured_catalog_is_closed_and_empty() {
+        let c = Catalog::unconfigured();
+        assert!(!c.is_configured() && !c.is_open(Utc::now()));
+        let v = c.view(Utc::now());
+        assert!(!v.open && v.items.is_empty());
+    }
+
+    #[test]
+    fn the_shipped_catalog_yaml_is_valid() {
+        let c = Catalog::parse(include_str!("../../catalog.yaml"), |_| true).unwrap();
+        assert!(!c.items.is_empty() && c.annual_fee.is_some() && c.qbo_invoices.is_some());
     }
 }

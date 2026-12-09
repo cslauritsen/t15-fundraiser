@@ -1,5 +1,7 @@
 # Troop 15 greenery fundraiser catalog (Sherwood Forest Farms, 2026 season).
-# Loaded at startup; restart to apply changes. Validate with: t15-fundraiser check-catalog
+# This file only SEEDS an empty database: on first start the server copies it into the database,
+# and from then on the catalog is edited at /admin/catalog and /admin/settings (this file is ignored).
+# Validate with: t15-fundraiser check-catalog
 # Ids are the vendor item numbers. Prices are the troop's retail prices from the SFF dashboard.
 
 # Orders are rejected after this moment (RFC 3339, explicit offset). EDT = -04:00.
@@ -16,6 +18,9 @@ fulfillment:
 
 # price_cents is all-in (shipping and any tax included).
 # image: filename in static/images/ (required). fulfillment: scout_delivery | direct_ship
+# Optional not_before / not_after: the item is offered from not_before through not_after, inclusive.
+# Each is a date (2026-11-01, the whole day at closes_at's offset) or a time with an offset;
+# leave one out for no limit on that side, both for always.
 items:
   # ---- Scout delivery (local group distribution) --------------------------------------------
   - id: syrup1

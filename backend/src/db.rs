@@ -135,7 +135,7 @@ CREATE TABLE match_rejections (
 /// fresh database gets every version in turn, and an existing one just gains the new tables.
 /// Version 5: a treasurer-set "active" flag on TroopTrack members, for sorting and filtering
 /// (people join and fade away). TroopTrack has no such field and a re-sync never changes it.
-/// Also drops TroopTrack's per-event youth fee: the campout rate comes from catalog.yaml.
+/// Also drops TroopTrack's per-event youth fee: the campout rate comes from the catalog settings.
 const SCHEMA_V5: &str = "
 ALTER TABLE tt_users ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1));
 ALTER TABLE tt_users ADD COLUMN active_set_by TEXT;
@@ -396,6 +396,37 @@ CREATE TABLE tt_tokens (
 );
 ";
 
+/// The catalog, moved out of catalog.yaml (see `catalog_store`): shop-wide settings as one JSON
+/// row, the items in display order, and product images uploaded at /admin/catalog.
+const SCHEMA_V11: &str = "
+CREATE TABLE catalog_settings (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    json       TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+);
+CREATE TABLE catalog_items (
+    id          TEXT PRIMARY KEY,
+    position    INTEGER NOT NULL,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL,
+    price_cents INTEGER NOT NULL,
+    fulfillment TEXT NOT NULL,
+    max_qty     INTEGER NOT NULL,
+    image       TEXT NOT NULL,
+    image_alt   TEXT NOT NULL,
+    not_before  TEXT,
+    not_after   TEXT
+);
+CREATE TABLE catalog_images (
+    name         TEXT PRIMARY KEY,
+    content_type TEXT NOT NULL,
+    bytes        BLOB NOT NULL,
+    uploaded_at  TEXT NOT NULL,
+    uploaded_by  TEXT NOT NULL
+);
+";
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -427,6 +458,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 10 {
         conn.execute_batch(&format!("BEGIN; {SCHEMA_V10} PRAGMA user_version = 10; COMMIT;"))?;
+    }
+    if version < 11 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V11} PRAGMA user_version = 11; COMMIT;"))?;
     }
     Ok(())
 }
@@ -2285,7 +2319,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         assert_eq!(annual_fee_years(&conn).unwrap(), Vec::<String>::new());
         // Idempotent.
         migrate(&conn).unwrap();
@@ -2306,7 +2340,7 @@ mod tests {
         migrate(&conn).unwrap();
 
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         let o = get_order(&conn, "o1").unwrap().unwrap();
         assert_eq!((o.status, o.total_cents, o.lines.len()), (OrderStatus::Paid, 3500, 1));
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM annual_fees", [], |r| r.get(0)).unwrap();
@@ -2534,7 +2568,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         assert_eq!(list_members(&conn).unwrap().len(), 1, "existing data survives");
         // The new tables accept rows, and the foreign keys are wired up.
         conn.execute_batch(
@@ -2571,7 +2605,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         let cols: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('tt_events')")
             .unwrap()
@@ -2761,7 +2795,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         // The hand-recorded invoice survives with null QBO columns.
         let row: (String, Option<i64>, Option<String>, Option<String>) = conn
             .query_row("SELECT invoice_number, qbo_batch_id, qbo_customer, qbo_product FROM campout_invoices", [], |r| {

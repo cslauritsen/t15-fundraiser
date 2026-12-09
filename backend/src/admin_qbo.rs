@@ -230,7 +230,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn snapshot_warn_days(st: &AppState) -> Option<i64> {
-    st.catalog.qbo_invoices.as_ref().map(|q| q.snapshot_warn_days)
+    st.catalog().qbo_invoices.as_ref().map(|q| q.snapshot_warn_days)
 }
 
 // ---- Customers ---------------------------------------------------------------------------------
@@ -458,7 +458,7 @@ async fn render_products(st: &AppState, email: &str, query: &str, notice: Option
         }
     };
     tracing::info!(email, products = d.products.len(), "admin viewed QBO product snapshot");
-    let rate = st.catalog.annual_fee.as_ref().and_then(|a| a.campout_rate_cents);
+    let rate = st.catalog().annual_fee.as_ref().and_then(|a| a.campout_rate_cents);
     let html = products_html(&d, query, notice, (st.now)(), snapshot_warn_days(st), rate);
     let mut resp = private_page("QuickBooks products", &html);
     *resp.status_mut() = status;

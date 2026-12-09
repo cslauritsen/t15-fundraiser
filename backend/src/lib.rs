@@ -6,6 +6,8 @@ pub mod admin_qbo;
 pub mod annual_fee;
 pub mod auth;
 pub mod catalog;
+pub mod catalog_store;
+pub mod admin_catalog;
 pub mod config;
 pub mod db;
 pub mod export;
@@ -27,7 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use catalog::Catalog;
+use catalog_store::CatalogStore;
 use chrono::{DateTime, Utc};
 use db::{Db, PaidOutcome, ts};
 use ratelimit::RateLimiter;
@@ -42,7 +44,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use stripe::{PaymentProvider, SessionInfo, SessionLine, SessionRequest};
-use tower::ServiceBuilder;
+use tower::{ServiceBuilder, ServiceExt};
 use tower_http::{
     compression::CompressionLayer,
     services::{ServeDir, ServeFile},
@@ -56,7 +58,8 @@ const WEBHOOK_TOLERANCE_SECS: i64 = 300;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub catalog: Arc<Catalog>,
+    /// The live catalog (settings and items); edited at /admin/catalog and /admin/settings.
+    pub catalog: CatalogStore,
     pub db: Db,
     pub provider: Arc<dyn PaymentProvider>,
     pub webhook_secret: Arc<SecretString>,
@@ -72,6 +75,13 @@ pub struct AppState {
     pub auth_limiter: Arc<RateLimiter>,
     /// TroopTrack sync settings; `None` hides the sync (no `TT_PARTNER_TOKEN`).
     pub trooptrack: Option<Arc<trooptrack::TtConfig>>,
+}
+
+impl AppState {
+    /// The catalog as of now; hold the returned snapshot for the length of a request.
+    pub fn catalog(&self) -> Arc<catalog::Catalog> {
+        self.catalog.get()
+    }
 }
 
 /// Where static files live; `None` in tests.
@@ -118,8 +128,16 @@ pub fn router(state: AppState, dirs: Option<StaticDirs>) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
         .layer(DefaultBodyLimit::max(64 * 1024));
 
+    // Product photos: uploaded ones from the database, then files in static/images/.
+    let static_images = dirs.as_ref().map(|d| ServeDir::new(d.static_dir.join("images")));
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/images/{name}",
+            get(move |State(st): State<AppState>, Path(name): Path<String>, req: Request| {
+                product_image(st, name, req, static_images.clone())
+            }),
+        )
         .route("/api/catalog", get(catalog))
         .route("/api/orders/{id}/status", get(order_status))
         .route("/api/annual-fee", get(annual_fee::info))
@@ -136,21 +154,52 @@ pub fn router(state: AppState, dirs: Option<StaticDirs>) -> Router {
         .route("/api/{*rest}", any(|| async { ApiError::not_found() }));
 
     if let Some(d) = dirs {
-        let images = ServiceBuilder::new()
-            .layer(SetResponseHeaderLayer::if_not_present(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("public, max-age=86400"),
-            ))
-            .service(ServeDir::new(d.static_dir.join("images")));
         // Unknown paths get index.html (with 200) so client-side routes like /success work.
         let spa = ServeDir::new(&d.frontend_dir).fallback(ServeFile::new(d.frontend_dir.join("index.html")));
         app = app
-            .nest_service("/images", images)
             .fallback_service(spa)
             .layer(middleware::from_fn(static_cache_headers));
     }
 
     app.layer(CompressionLayer::new()).layer(TraceLayer::new_for_http()).with_state(state)
+}
+
+/// `/images/{name}`: an image uploaded at /admin/catalog, else the file in `static/images/`.
+/// Uploads can be replaced under the same name, so they are cached only briefly.
+async fn product_image(st: AppState, name: String, req: Request, static_images: Option<ServeDir>) -> Response {
+    if catalog::valid_image_name(&name) {
+        let n = name.clone();
+        match st.db.call(move |c| catalog_store::get_image(c, &n)).await {
+            Ok(Some((content_type, bytes))) => {
+                return (
+                    [
+                        (header::CONTENT_TYPE, content_type),
+                        (header::CACHE_CONTROL, "public, max-age=300".to_string()),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                    ],
+                    bytes,
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(image = name, "loading image failed: {e:#}"),
+        }
+    }
+    let Some(dir) = static_images else { return StatusCode::NOT_FOUND.into_response() };
+    // ServeDir resolves the request path against its root, so drop the /images prefix.
+    let (mut parts, body) = req.into_parts();
+    let rest = parts.uri.path().strip_prefix("/images").unwrap_or("/").to_string();
+    parts.uri = match rest.parse() {
+        Ok(u) => u,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let served = ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, header::HeaderValue::from_static("public, max-age=86400")))
+        .service(dir);
+    match served.oneshot(Request::from_parts(parts, body)).await {
+        Ok(resp) => resp.into_response(),
+        Err(never) => match never {},
+    }
 }
 
 /// Trunk content-hashes the wasm/js/css filenames, so those can be cached forever;
@@ -205,7 +254,7 @@ async fn rate_limit(State(st): State<AppState>, req: Request, next: Next) -> Res
 }
 
 async fn catalog(State(st): State<AppState>) -> Json<CatalogResponse> {
-    Json(st.catalog.view((st.now)()))
+    Json(st.catalog().view((st.now)()))
 }
 
 async fn checkout(
@@ -213,10 +262,12 @@ async fn checkout(
     Json(req): Json<CheckoutRequest>,
 ) -> Result<Json<CheckoutResponse>, ApiError> {
     let now = (st.now)();
-    if !st.catalog.is_open(now) {
+    let catalog = st.catalog();
+    if !catalog.is_open(now) {
         return Err(ApiError::new(StatusCode::CONFLICT, "closed", "Orders are closed. Thank you for your support!"));
     }
-    let view = st.catalog.view(now);
+    // Only items offered right now can be bought.
+    let view = catalog.view(now);
     let order = validate_checkout(&req, &view).map_err(|fields: Vec<FieldError>| ApiError {
         status: StatusCode::UNPROCESSABLE_ENTITY,
         body: ErrorResponse { code: "invalid".into(), message: "Please fix the highlighted fields.".into(), fields },

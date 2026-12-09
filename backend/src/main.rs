@@ -5,6 +5,7 @@ use t15_fundraiser::{
     AppState, StaticDirs,
     auth,
     catalog::Catalog,
+    catalog_store::{CatalogStore, Opened},
     config::{self, CatalogPaths, Config},
     db::{self, Db},
     export,
@@ -21,7 +22,8 @@ const USAGE: &str = "usage: t15-fundraiser [serve | export | export-annual-fees 
   export              print paid and needs_review orders as CSV to stdout
   export-annual-fees  print annual camping fee payments (one row per scout) as CSV to stdout;
                       --year limits it to one scouting year, e.g. --year 2026-2027
-  check-catalog       validate catalog.yaml and list its items
+  check-catalog       validate catalog.yaml (only used to seed an empty database; the live
+                      catalog is edited at /admin/catalog) and list its items
   invite-admin        create an admin invitation and print its single-use link (needs only
                       BASE_URL, DATABASE_PATH, INVITE_TTL_HOURS). Use it for the first admin and
                       when everyone is locked out; it re-enables a disabled admin. --name sets
@@ -134,9 +136,8 @@ async fn export() -> Result<()> {
     let db = Db::open(&Config::database_path_from_env())?;
     let rows = db.call(|c| db::list_orders_for_export(c)).await?;
     // Product columns follow catalog order; without a readable catalog they fall back to the ids in the orders.
-    let p = CatalogPaths::from_env();
-    let item_ids = match Catalog::load(&p.catalog_path, &p.images_dir, false) {
-        Ok(c) => c.view(chrono::Utc::now()).items.into_iter().map(|i| i.id).collect(),
+    let item_ids = match CatalogStore::open(&db, None, None, false) {
+        Ok((c, _)) => c.get().item_ids(),
         Err(e) => {
             eprintln!("warning: catalog not loaded ({e:#}); product columns are in id order");
             Vec::new()
@@ -154,11 +155,32 @@ async fn serve() -> Result<()> {
     // Fail fast, before touching the catalog or database, on a BASE_URL passkeys cannot use.
     let ceremony = auth::ceremony::Ceremony::new(&cfg.base_url).context("BASE_URL is not usable for passkeys")?;
     let images_dir = cfg.static_dir.join("images");
-    let catalog = Catalog::load(&cfg.catalog_path, &images_dir, !cfg.allow_missing_images)
-        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
     let db = Db::open(&cfg.database_path).context("opening database")?;
+    // The catalog lives in the database; catalog.yaml only seeds an empty one.
+    let seed = match std::fs::read_to_string(&cfg.catalog_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", cfg.catalog_path.display())),
+    };
+    let (catalog, opened) = CatalogStore::open(&db, seed.as_deref(), Some(images_dir), !cfg.allow_missing_images)
+        .map_err(|e| anyhow::anyhow!("invalid catalog {}: {e:#}", cfg.catalog_path.display()))?;
+    match opened {
+        Opened::Seeded => tracing::info!(
+            path = %cfg.catalog_path.display(),
+            items = catalog.get().items.len(),
+            "catalog copied into the database; edit it at /admin/catalog from now on"
+        ),
+        Opened::Loaded if seed.is_some() => tracing::info!(
+            path = %cfg.catalog_path.display(),
+            "catalog loaded from the database; the catalog file is ignored (edit at /admin/catalog)"
+        ),
+        Opened::Loaded => tracing::info!("catalog loaded from the database"),
+        Opened::Unconfigured => tracing::warn!(
+            "no catalog in the database and no catalog file: the shop is closed until /admin/settings is saved"
+        ),
+    }
     let state = AppState {
-        catalog: Arc::new(catalog),
+        catalog,
         db,
         provider: Arc::new(StripeClient::new(cfg.stripe_secret_key)),
         webhook_secret: Arc::new(cfg.stripe_webhook_secret),
