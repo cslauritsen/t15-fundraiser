@@ -210,6 +210,17 @@ format, so the simplest edit is download, change in a spreadsheet, import.
 `static/images/`; uploads win when both exist. Both are served at `/images/{name}`. An uploaded
 image cannot be deleted while an item uses it.
 
+**Browser check.** `backend/tests/api.rs` covers the catalog routes in-process. For the real thing,
+`scripts/catalog-e2e.js` builds a throwaway directory (its own `catalog.yaml`, `static/images/`
+and SQLite files), runs the real binary, enrolls an admin with Chromium's virtual authenticator
+and drives every catalog function through the pages: the seed and the item windows as the shop
+and checkout see them, adding, editing and deleting items, refused changes, image upload, CSV
+download and import (merge, replace, bad files), the settings, and a restart that must serve
+exactly what was edited. It checks the results in the page, through the API and in the database
+file. Run `cargo build -p t15-fundraiser && node scripts/catalog-e2e.js` (needs `playwright` and
+`python3`); it exits non-zero on any failure and, with `E2E_KEEP=1`, keeps its screenshots and
+server logs.
+
 ## Annual camping fee
 
 `/annual-fee` lets a parent pay the troop's annual camping fee for one or more scouts in a single
