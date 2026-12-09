@@ -117,6 +117,7 @@ mod tests {
             display_name: "A".into(),
             session_id: 1,
             last_verified_at: verified,
+            roles: Default::default(),
         }
     }
 

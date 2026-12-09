@@ -23,6 +23,7 @@ use crate::catalog::{
     default_first_number, default_snapshot_warn_days, valid_image_name, valid_item_id,
 };
 use crate::catalog_store::{self, Draft};
+use crate::auth::roles::{Perm, Roles};
 use crate::{AppState, auth::AdminSession};
 use axum::{
     Form, Router,
@@ -1014,15 +1015,66 @@ impl SettingsForm {
     }
 }
 
-fn settings_html(f: &SettingsForm, problems: &[String], notice: Option<&str>) -> String {
+/// Which parts of the settings page an admin may see and save: the shop section is the shop
+/// manager's, the annual fee and QuickBooks sections the treasurer's; a superuser has both.
+#[derive(Clone, Copy)]
+struct Sections {
+    shop: bool,
+    money: bool,
+}
+
+impl Sections {
+    fn for_roles(r: Roles) -> Self {
+        Sections { shop: r.can(Perm::Catalog), money: r.can(Perm::Finance) }
+    }
+}
+
+impl SettingsForm {
+    /// `self` with the sections the admin may not change taken from `current` instead, so a
+    /// field slipped into the POST for another role's section is ignored.
+    fn merged_over(mut self, current: &SettingsForm, sections: Sections) -> Self {
+        if !sections.shop {
+            self.closes_at = current.closes_at.clone();
+            self.delivery_note = current.delivery_note.clone();
+            self.shipping_note = current.shipping_note.clone();
+            self.support_email = current.support_email.clone();
+            self.support_phone = current.support_phone.clone();
+            self.local_zip_prefixes = current.local_zip_prefixes.clone();
+            self.local_zips = current.local_zips.clone();
+        }
+        if !sections.money {
+            self.fee_enabled = current.fee_enabled.clone();
+            self.fee_scouting_year = current.fee_scouting_year.clone();
+            self.fee_amount = current.fee_amount.clone();
+            self.fee_closes_at = current.fee_closes_at.clone();
+            self.fee_max_scouts = current.fee_max_scouts.clone();
+            self.fee_note = current.fee_note.clone();
+            self.fee_campout_rate = current.fee_campout_rate.clone();
+            self.qbo_enabled = current.qbo_enabled.clone();
+            self.qbo_terms = current.qbo_terms.clone();
+            self.qbo_number_prefix = current.qbo_number_prefix.clone();
+            self.qbo_first_number = current.qbo_first_number.clone();
+            self.qbo_note_to_customer = current.qbo_note_to_customer.clone();
+            self.qbo_snapshot_warn_days = current.qbo_snapshot_warn_days.clone();
+        }
+        self
+    }
+}
+
+fn settings_html(f: &SettingsForm, sections: Sections, problems: &[String], notice: Option<&str>) -> String {
     let e = |s: &str| html_escape(s);
     let checked = |o: &Option<String>| if o.is_some() { " checked" } else { "" };
-    let mut h = String::from("<p><a href=\"/admin/catalog\">Catalog</a></p><h1>Shop settings</h1>");
+    let mut h = String::new();
+    if sections.shop {
+        h += "<p><a href=\"/admin/catalog\">Catalog</a></p>";
+    }
+    h += "<h1>Settings</h1>";
     h += &notice_html(notice);
     h += &problems_html(problems);
-    h += &format!(
-        "<form method=\"post\" action=\"/admin/settings\">\
-         <h2>Greenery sale</h2>\
+    h += "<form method=\"post\" action=\"/admin/settings\">";
+    if sections.shop {
+        h += &format!(
+        "<h2>Greenery sale</h2>\
          <p><label>Orders close at<br><input name=\"closes_at\" value=\"{}\" required size=\"30\" placeholder=\"2026-10-30T23:59:59-04:00\"></label><br>\
          <small>Orders are refused after this moment. Write it with the local offset (EDT is -04:00, EST -05:00): \
          that offset is also the shop's time zone for item dates.</small></p>\
@@ -1033,8 +1085,19 @@ fn settings_html(f: &SettingsForm, problems: &[String], notice: Option<&str>) ->
          <small>A delivery address is local if its ZIP starts with a prefix or is one of the codes; separate with commas. \
          Needed when any item is scout-delivered.</small></p>\
          <p><label>Support email<br><input name=\"support_email\" value=\"{}\" size=\"30\"></label></p>\
-         <p><label>Support phone<br><input name=\"support_phone\" value=\"{}\" size=\"20\"></label></p>\
-         <h2>Annual camping fee</h2>\
+         <p><label>Support phone<br><input name=\"support_phone\" value=\"{}\" size=\"20\"></label></p>",
+        e(&f.closes_at),
+        e(&f.delivery_note),
+        e(&f.shipping_note),
+        e(&f.local_zip_prefixes),
+        e(&f.local_zips),
+        e(&f.support_email),
+        e(&f.support_phone),
+        );
+    }
+    if sections.money {
+        h += &format!(
+        "<h2>Annual camping fee</h2>\
          <p><label><input type=\"checkbox\" name=\"fee_enabled\" value=\"1\"{}> Offer the annual fee page (/annual-fee)</label></p>\
          <p><label>Scouting year<br><input name=\"fee_scouting_year\" value=\"{}\" size=\"12\" placeholder=\"2026-2027\"></label></p>\
          <p><label>Amount per scout ($)<br><input name=\"fee_amount\" value=\"{}\" size=\"10\" inputmode=\"decimal\"></label></p>\
@@ -1051,15 +1114,7 @@ fn settings_html(f: &SettingsForm, problems: &[String], notice: Option<&str>) ->
          <p><label>First invoice number<br><input name=\"qbo_first_number\" value=\"{}\" size=\"10\" inputmode=\"numeric\"></label><br>\
          <small>The first number is used only while no invoice number has been issued yet.</small></p>\
          <p><label>Note to customer (optional)<br><input name=\"qbo_note_to_customer\" value=\"{}\" size=\"70\"></label></p>\
-         <p><label>Warn when the customer snapshot is older than (days)<br><input name=\"qbo_snapshot_warn_days\" value=\"{}\" size=\"5\" inputmode=\"numeric\"></label></p>\
-         <p><button class=\"btn-primary\" type=\"submit\">Save settings</button></p></form>",
-        e(&f.closes_at),
-        e(&f.delivery_note),
-        e(&f.shipping_note),
-        e(&f.local_zip_prefixes),
-        e(&f.local_zips),
-        e(&f.support_email),
-        e(&f.support_phone),
+         <p><label>Warn when the customer snapshot is older than (days)<br><input name=\"qbo_snapshot_warn_days\" value=\"{}\" size=\"5\" inputmode=\"numeric\"></label></p>",
         checked(&f.fee_enabled),
         e(&f.fee_scouting_year),
         e(&f.fee_amount),
@@ -1073,38 +1128,48 @@ fn settings_html(f: &SettingsForm, problems: &[String], notice: Option<&str>) ->
         e(&f.qbo_first_number),
         e(&f.qbo_note_to_customer),
         e(&f.qbo_snapshot_warn_days),
-    );
+        );
+    }
+    h += "<p><button class=\"btn-primary\" type=\"submit\">Save settings</button></p></form>";
     h
 }
 
-async fn settings_page(State(st): State<AppState>, AdminSession { email, .. }: AdminSession, Query(q): Query<NoticeQuery>) -> Response {
-    tracing::info!(email, "admin viewed shop settings");
+async fn settings_page(
+    State(st): State<AppState>,
+    AdminSession { email, roles, .. }: AdminSession,
+    Query(q): Query<NoticeQuery>,
+) -> Response {
+    tracing::info!(email, "admin viewed settings");
     let catalog = st.catalog();
-    private_page("Shop settings", &settings_html(&SettingsForm::from_settings(catalog.settings.as_ref()), &[], q.notice.as_deref()))
+    let form = SettingsForm::from_settings(catalog.settings.as_ref());
+    private_page("Settings", &settings_html(&form, Sections::for_roles(roles), &[], q.notice.as_deref()))
 }
 
 async fn save_settings(
     State(st): State<AppState>,
-    AdminSession { email, .. }: AdminSession,
+    AdminSession { email, roles, .. }: AdminSession,
     headers: HeaderMap,
     Form(f): Form<SettingsForm>,
 ) -> Response {
     if foreign_origin(&st, &headers) {
         return refused(&email, "settings save");
     }
+    let sections = Sections::for_roles(roles);
     let invalid = |p: Vec<String>| {
-        let mut resp = private_page("Shop settings", &settings_html(&f, &p, None));
+        let mut resp = private_page("Settings", &settings_html(&f, sections, &p, None));
         *resp.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
         resp
     };
-    let settings = match f.to_settings() {
-        Ok(s) => s,
-        Err(p) => return invalid(p),
-    };
+    let submitted = f.clone();
     let result = st
         .catalog
         .update(&st.db, &email, (st.now)(), move |d: &mut Draft| {
-            d.settings = Some(settings);
+            if d.settings.is_none() && !sections.shop {
+                return Err(vec!["The shop settings have not been filled in yet. A shop manager or superuser does that first.".into()]);
+            }
+            // Merged with what is stored at the moment of saving, under the catalog lock.
+            let merged = submitted.merged_over(&SettingsForm::from_settings(d.settings.as_ref()), sections);
+            d.settings = Some(merged.to_settings()?);
             Ok(())
         })
         .await;

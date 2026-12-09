@@ -83,6 +83,7 @@ async function withAuthenticator(context, page) {
   await page.goto('/admin/users');
   await page.fill('form[action="/admin/users/invite"] input[name=email]', 'second@example.org');
   await page.fill('form[action="/admin/users/invite"] input[name=display_name]', 'Second Admin');
+  await page.check('form[action="/admin/users/invite"] input[name=role_treasurer]');
   await page.locator('form[action="/admin/users/invite"] [type=submit]').click();
   await page.waitForFunction(() => /\/admin\/invite\//.test(document.body.innerText) || /\/admin\/invite\//.test(document.documentElement.innerHTML), null, { timeout: 15000 }).catch(() => {});
   const inviteHtml = await page.content();
