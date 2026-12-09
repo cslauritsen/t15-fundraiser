@@ -2,6 +2,9 @@
  * instead of sprinkling utility classes through Rust strings, the existing elements and a few
  * semantic classes (.btn-*, .alert, .notice, .dup, ...) are styled here with Tailwind's @apply.
  *
+ * Phones: everything at or below 700px wide ("max-[700px]:") is the phone layout. That is the
+ * one breakpoint, shared with the navigation, so the page changes shape in a single step.
+ *
  * Build (see backend/assets/README.md): the output admin.css is committed and embedded in the
  * binary, so neither cargo nor Docker needs Tailwind.
  */
@@ -27,7 +30,7 @@
   }
   /* Pages without the navigation column (sign-in, invitations) are a centered card. */
   body:not(:has(.shell)) {
-    @apply mx-auto max-w-xl pt-10;
+    @apply mx-auto max-w-xl pt-10 max-[700px]:pt-4;
   }
   h1 {
     @apply mb-4 text-2xl font-bold text-brand-900;
@@ -49,6 +52,11 @@
   }
   a {
     @apply text-brand-700 underline underline-offset-2 hover:text-brand-900;
+  }
+  /* Links in table cells and lists are the only tap target in their row: give them height. */
+  td a,
+  li a {
+    @apply max-[700px]:inline-block max-[700px]:py-1.5;
   }
   a:focus-visible {
     @apply rounded-sm outline-2 outline-offset-2 outline-brand-600;
@@ -72,16 +80,30 @@
   }
   table {
     @apply border-collapse border border-stone-300 bg-white text-sm shadow-xs;
+    /* On a phone a wide table scrolls sideways inside its own box (a block-level table keeps its
+     * rows aligned), rather than stretching the whole page and shrinking everything to fit. */
+    @apply max-[700px]:block max-[700px]:max-w-full max-[700px]:overflow-x-auto;
   }
   th,
   td {
     @apply border border-stone-200 px-3 py-1.5 text-left align-top;
   }
+  /* Text cells get a width floor on a phone: squeezed to their narrowest, a column of prose (an
+   * items list, a reason) wraps one word per line and every row turns into a tall strip. Headers
+   * stay on one line; numeric cells (td.n) stay as narrow as their figures. */
+  td:not(.n) {
+    @apply max-[700px]:min-w-34;
+  }
   th {
-    @apply bg-stone-100 font-semibold text-stone-700;
+    @apply bg-stone-100 font-semibold text-stone-700 max-[700px]:whitespace-nowrap;
   }
   tr:hover > td {
     @apply bg-brand-50/60;
+  }
+  /* A last column that holds buttons (Revoke, Remove, Re-enable...) stays pinned to the right
+   * edge while the rest of the table scrolls, so the action is never off-screen on a phone. */
+  td:last-child:has(> form, > button, > .btn) {
+    @apply max-[700px]:sticky max-[700px]:right-0 max-[700px]:min-w-0 max-[700px]:bg-white max-[700px]:shadow-[-8px_0_8px_-8px_rgb(0_0_0/0.25)];
   }
   td.n {
     @apply text-right tabular-nums;
@@ -95,6 +117,19 @@
   select,
   textarea {
     @apply rounded-md border border-stone-300 bg-white px-2.5 py-1.5 text-sm text-stone-900 shadow-xs placeholder:text-stone-400 focus-visible:border-brand-600 focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-brand-600;
+    /* iOS Safari zooms the page into any field with text smaller than 16px. */
+    @apply max-[700px]:min-h-10 max-[700px]:text-base;
+  }
+  /* A label that wraps a field puts the field on its own full-width line on a phone. */
+  label:has(> input:not([type="checkbox"], [type="radio"], [type="hidden"], [type="file"], [type="submit"], [type="button"])),
+  label:has(> select),
+  label:has(> textarea) {
+    @apply max-[700px]:block;
+  }
+  label > input:not([type="checkbox"], [type="radio"], [type="hidden"], [type="file"], [type="submit"], [type="button"]),
+  label > select,
+  label > textarea {
+    @apply max-[700px]:mt-1 max-[700px]:w-full;
   }
   input:disabled,
   select:disabled,
@@ -103,7 +138,7 @@
   }
   input[type="checkbox"],
   input[type="radio"] {
-    @apply accent-brand-700;
+    @apply accent-brand-700 max-[700px]:size-5;
   }
   input[type="file"] {
     @apply text-sm file:mr-3 file:cursor-pointer file:rounded-md file:border file:border-stone-300 file:bg-white file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-stone-800 hover:file:bg-stone-100;
@@ -121,6 +156,7 @@
   input[type="button"],
   .btn {
     @apply inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-stone-300 bg-white px-3.5 py-1.5 text-sm font-semibold whitespace-nowrap text-stone-800 no-underline shadow-xs transition-colors select-none;
+    @apply max-[700px]:min-h-11;
     @apply hover:border-stone-400 hover:bg-stone-100 hover:text-stone-900 active:bg-stone-200;
     @apply focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600;
     @apply disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none disabled:hover:border-stone-300 disabled:hover:bg-white;
@@ -132,7 +168,7 @@
   td .btn,
   td input[type="submit"],
   .btn-sm {
-    @apply min-h-7 px-2.5 py-0.5 text-xs;
+    @apply min-h-7 px-2.5 py-0.5 text-xs max-[700px]:min-h-10 max-[700px]:px-3 max-[700px]:text-sm;
   }
 
   .btn-primary {
@@ -172,28 +208,46 @@
     @apply max-w-xs;
   }
 
-  /* ---- Navigation column --------------------------------------------------------------- */
+  /* ---- Navigation column ---------------------------------------------------------------
+   * Wide screens: a sticky sidebar, always open. Phones: the same links behind a "Menu" bar
+   * (the <details> is closed by a tiny inline script in admin_nav(), and stays open without it),
+   * in two columns of finger-sized links. */
   .shell {
-    @apply flex items-start gap-6 max-[700px]:flex-col max-[700px]:gap-0;
+    @apply flex items-start gap-6 max-[700px]:flex-col max-[700px]:items-stretch max-[700px]:gap-3;
   }
   nav.side {
-    @apply sticky top-4 flex w-52 flex-none flex-col gap-0.5 rounded-lg border border-stone-200 bg-white p-3 shadow-xs;
-    @apply max-[700px]:static max-[700px]:w-full max-[700px]:flex-row max-[700px]:flex-wrap max-[700px]:gap-x-2;
+    @apply sticky top-4 w-52 flex-none rounded-lg border border-stone-200 bg-white p-3 shadow-xs;
+    @apply max-[700px]:static max-[700px]:w-full max-[700px]:p-0;
+  }
+  nav.side summary {
+    @apply hidden list-none font-semibold text-brand-800 [&::-webkit-details-marker]:hidden;
+    @apply max-[700px]:flex max-[700px]:min-h-11 max-[700px]:items-center max-[700px]:justify-between max-[700px]:px-4;
+  }
+  nav.side summary::after {
+    content: "\25BE";
+  }
+  nav.side details[open] > summary::after {
+    content: "\25B4";
+  }
+  nav.side .items {
+    @apply flex flex-col gap-0.5;
+    @apply max-[700px]:grid max-[700px]:grid-cols-2 max-[700px]:gap-1 max-[700px]:border-t max-[700px]:border-stone-200 max-[700px]:p-3;
   }
   nav.side h2 {
-    @apply mt-4 mb-1 border-0 px-2 pb-0 text-xs font-semibold tracking-wider text-stone-500 uppercase max-[700px]:mt-2 max-[700px]:w-full;
+    @apply mt-4 mb-1 border-0 px-2 pb-0 text-xs font-semibold tracking-wider text-stone-500 uppercase max-[700px]:col-span-2 max-[700px]:mt-3;
   }
   nav.side a {
     @apply rounded-md px-2 py-1 text-sm text-stone-700 no-underline hover:bg-brand-50 hover:text-brand-900;
+    @apply max-[700px]:flex max-[700px]:min-h-11 max-[700px]:items-center;
   }
   nav.side a[aria-current] {
     @apply bg-brand-100 font-semibold text-brand-900;
   }
   nav.side a.home {
-    @apply text-base font-bold text-brand-800;
+    @apply text-base font-bold text-brand-800 max-[700px]:col-span-2;
   }
   nav.side form {
-    @apply mt-3 mb-0 border-t border-stone-200 pt-3;
+    @apply mt-3 mb-0 border-t border-stone-200 pt-3 max-[700px]:col-span-2 max-[700px]:mt-2;
   }
   nav.side form button {
     @apply w-full justify-start;
