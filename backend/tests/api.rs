@@ -4925,3 +4925,24 @@ async fn uploaded_images_are_served_and_protected_while_in_use() {
     assert_eq!(admin_form(&h, "/admin/catalog/item/wreath", &item.replace("Syrup.png", "wreath.jpg")).await.0, StatusCode::SEE_OTHER);
     assert_eq!(admin_form(&h, "/admin/catalog/images/delete", "name=Syrup.png").await.0, StatusCode::SEE_OTHER);
 }
+
+// ---- phone layout ----
+
+/// The navigation collapses to a "Menu" bar on a phone, which depends on this markup: an open
+/// `<details>` (so every link shows when the script doesn't run), a summary to tap, and the
+/// inline script that closes it at the stylesheet's 700px breakpoint.
+#[tokio::test]
+async fn navigation_collapses_into_a_menu_on_phones_and_stays_open_without_script() {
+    let h = harness();
+    let (_, _, html) = admin_get(&h, "/admin/orders", true).await;
+    assert!(html.contains("<details class=\"menu\" open><summary>Menu</summary>"), "{html}");
+    assert!(html.contains("<script id=\"nav-collapse\">") && html.contains("(max-width:700px)"), "{html}");
+    // Every link is inside the details, so a closed menu hides all of them and an open one shows all.
+    let (details, nav_end) = (html.find("<details").unwrap(), html.find("</nav>").unwrap());
+    for link in ["href=\"/admin/orders\"", "href=\"/admin/account\"", "action=\"/admin/logout\""] {
+        let at = html.find(link).unwrap();
+        assert!(details < at && at < nav_end, "{link} is outside the menu: {html}");
+    }
+    // The viewport meta tag is what makes the phone layout apply at all.
+    assert!(html.contains("name=\"viewport\" content=\"width=device-width, initial-scale=1\""), "{html}");
+}
