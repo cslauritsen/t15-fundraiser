@@ -11,3 +11,4 @@ docker-compose.run.yml
 Customers*.xlsx
 Customers*.csv
 .claude/worktrees/
+node_modules/
