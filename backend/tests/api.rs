@@ -14,7 +14,12 @@ use std::sync::{Arc, Mutex, atomic::{AtomicI64, Ordering}};
 use std::time::Duration;
 use t15_fundraiser::{
     AppState,
-    auth::{ceremony::Ceremony, session::SignInMethod, store},
+    auth::{
+        ceremony::Ceremony,
+        roles::{Role, Roles},
+        session::SignInMethod,
+        store,
+    },
     catalog_store::CatalogStore,
     db::{self, Db},
     ratelimit::RateLimiter,
@@ -331,6 +336,7 @@ fn harness_full(catalog: &str, trooptrack: Option<trooptrack::TtConfig>) -> Harn
     let (hash, now) = (store::hash_token(&admin_token), (state.now)());
     db.call_blocking(|c| {
         let user = store::create_user(c, "00000000-0000-4000-8000-000000000001", ADMIN, "Test Admin", now)?;
+        store::set_roles(c, user, Roles::from_slice(&[Role::Superuser]))?;
         store::create_session(c, &hash, user, SignInMethod::Passkey.as_str(), "test", now)
     })
     .unwrap();
@@ -3032,7 +3038,7 @@ mod invites {
     async fn invite(h: &Harness, email: &str) -> String {
         let (now, email) = (at(h), email.to_string());
         h.db
-            .call(move |c| Ok(invite_admin_cli(c, ORIGIN, chrono::Duration::hours(72), now, &email, None)))
+            .call(move |c| Ok(invite_admin_cli(c, ORIGIN, chrono::Duration::hours(72), now, &email, None, Roles::from_slice(&[Role::Superuser]))))
             .await
             .unwrap()
             .unwrap()
@@ -3330,7 +3336,7 @@ mod invites {
     #[tokio::test]
     async fn the_invite_form_shows_the_link_once_and_stores_only_its_hash() {
         let h = harness();
-        let r = post_form(&h, "/admin/users/invite", "email=Pat%40Example.org&display_name=+Pat+Q+", None).await;
+        let r = post_form(&h, "/admin/users/invite", "email=Pat%40Example.org&display_name=+Pat+Q+&role_treasurer=1", None).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         assert_eq!(r.headers.get("cache-control").unwrap(), "no-store");
         assert_eq!(r.headers.get("referrer-policy").unwrap(), "same-origin");
@@ -3345,7 +3351,7 @@ mod invites {
         assert_eq!(stored, store::hash_token(&token));
         assert_eq!(get(&h, &format!("/admin/invite/{token}")).await.status, StatusCode::OK);
         // A second invitation for the same email revokes the first.
-        let r2 = post_form(&h, "/admin/users/invite", "email=pat%40example.org&display_name=Pat", None).await;
+        let r2 = post_form(&h, "/admin/users/invite", "email=pat%40example.org&display_name=Pat&role_treasurer=1", None).await;
         assert_eq!(r2.status, StatusCode::OK);
         assert_eq!(get(&h, &format!("/admin/invite/{token}")).await.status, StatusCode::GONE);
     }
@@ -3353,19 +3359,19 @@ mod invites {
     #[tokio::test]
     async fn the_invite_form_validates_and_refuses_disabled_admins() {
         let h = harness();
-        let too_long = format!("email=a%40example.org&display_name={}", "x".repeat(81));
-        for form in ["email=nope&display_name=A", "email=a%40example.org&display_name=+", too_long.as_str()] {
+        let too_long = format!("email=a%40example.org&display_name={}&role_treasurer=1", "x".repeat(81));
+        for form in ["email=nope&display_name=A&role_treasurer=1", "email=a%40example.org&display_name=+&role_treasurer=1", too_long.as_str()] {
             assert_eq!(post_form(&h, "/admin/users/invite", form, None).await.status, StatusCode::BAD_REQUEST, "{form}");
         }
         // An active admin can be re-invited (recovery).
-        assert_eq!(post_form(&h, "/admin/users/invite", "email=admin%40example.com&display_name=Me", None).await.status, StatusCode::OK);
+        assert_eq!(post_form(&h, "/admin/users/invite", "email=admin%40example.com&display_name=Me&role_treasurer=1", None).await.status, StatusCode::OK);
         // A disabled one cannot.
         accept(&h, &invite(&h, "off@example.org").await, &mut new_authenticator()).await;
         let uid = user(&h, "off@example.org").await.unwrap().id;
         let now = at(&h);
         h.db.call(move |c| store::disable_user(c, uid, ADMIN, now)).await.unwrap();
         let before = h.db.call(|c| store::list_invitations(c)).await.unwrap().len();
-        let r = post_form(&h, "/admin/users/invite", "email=off%40example.org&display_name=Off", None).await;
+        let r = post_form(&h, "/admin/users/invite", "email=off%40example.org&display_name=Off&role_treasurer=1", None).await;
         assert_eq!(r.status, StatusCode::CONFLICT);
         assert!(r.body.contains("Re-enable this admin first"), "{}", r.body);
         assert_eq!(h.db.call(|c| store::list_invitations(c)).await.unwrap().len(), before);
@@ -3381,7 +3387,7 @@ mod invites {
         advance_minutes(&h, 11);
         let revoke = format!("/admin/users/invitations/{id}/revoke");
         for (uri, form) in [
-            ("/admin/users/invite", "email=y%40example.org&display_name=Y"),
+            ("/admin/users/invite", "email=y%40example.org&display_name=Y&role_treasurer=1"),
             (revoke.as_str(), ""),
             ("/admin/account/recovery-codes", ""),
         ] {
@@ -3410,12 +3416,12 @@ mod invites {
         let id = h.db.call(|c| store::list_invitations(c)).await.unwrap()[0].id;
         // Signed out: redirected to /admin.
         for uri in ["/admin/users/invite".to_string(), format!("/admin/users/invitations/{id}/revoke"), "/admin/account/recovery-codes".to_string()] {
-            let r = call(&h, Method::POST, &uri, &[("content-type", "application/x-www-form-urlencoded")], "email=a%40b.org&display_name=A".into()).await;
+            let r = call(&h, Method::POST, &uri, &[("content-type", "application/x-www-form-urlencoded")], "email=a%40b.org&display_name=A&role_treasurer=1".into()).await;
             assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, Some("/admin")), "{uri}");
         }
         // Foreign origin: refused.
         for (uri, form) in [
-            ("/admin/users/invite".to_string(), "email=a%40b.org&display_name=A"),
+            ("/admin/users/invite".to_string(), "email=a%40b.org&display_name=A&role_treasurer=1"),
             (format!("/admin/users/invitations/{id}/revoke"), ""),
             ("/admin/account/recovery-codes".to_string(), ""),
             ("/admin/recover".to_string(), "email=a%40b.org&code=x"),
@@ -3586,6 +3592,40 @@ mod invites {
         let stored = code_hashes(&h, uid).await;
         assert_eq!(stored.len(), 10);
         assert!(stored.iter().all(|s| !new.contains(s)));
+    }
+
+    // --- roles ---------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_invite_form_assigns_roles_and_requires_one() {
+        let h = harness();
+        let r = post_form(&h, "/admin/users/invite", "email=t%40example.org&display_name=T&role_treasurer=1&role_shop_manager=1", None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert!(r.body.contains("Treasurer") && r.body.contains("Shop manager"), "the link page says which roles: {}", r.body);
+        let link = r.body.split("value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+        let token = link.rsplit('/').next().unwrap().to_string();
+        let mut auth = new_authenticator();
+        assert_eq!(accept(&h, &token, &mut auth).await.status, StatusCode::OK);
+        let u = user(&h, "t@example.org").await.unwrap();
+        assert_eq!(u.roles, Roles::from_slice(&[Role::Treasurer, Role::ShopManager]));
+
+        let r = post_form(&h, "/admin/users/invite", "email=n%40example.org&display_name=N", None).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(r.body.contains("Choose at least one role"), "{}", r.body);
+        assert_eq!(h.db.call(|c| store::list_invitations(c)).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn accepting_a_recovery_invitation_gives_the_invitations_roles() {
+        let h = harness();
+        let token = invite(&h, "pat@example.org").await;
+        accept(&h, &token, &mut new_authenticator()).await;
+        assert_eq!(user(&h, "pat@example.org").await.unwrap().roles, Roles::from_slice(&[Role::Superuser]));
+        // A superuser re-invites Pat (lost passkey) as treasurer only.
+        let r = post_form(&h, "/admin/users/invite", "email=pat%40example.org&display_name=Pat&role_treasurer=1", None).await;
+        let link = r.body.split("value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+        accept(&h, link.rsplit('/').next().unwrap(), &mut new_authenticator()).await;
+        assert_eq!(user(&h, "pat@example.org").await.unwrap().roles, Roles::from_slice(&[Role::Treasurer]));
     }
 }
 
@@ -4945,4 +4985,269 @@ async fn navigation_collapses_into_a_menu_on_phones_and_stays_open_without_scrip
     }
     // The viewport meta tag is what makes the phone layout apply at all.
     assert!(html.contains("name=\"viewport\" content=\"width=device-width, initial-scale=1\""), "{html}");
+}
+
+
+// ---- Roles (RBAC) --------------------------------------------------------------------------------
+
+const SUPER: &[Role] = &[Role::Superuser];
+const SHOP: &[Role] = &[Role::ShopManager];
+const TREAS: &[Role] = &[Role::Treasurer];
+const NOBODY: &[Role] = &[];
+const NO_ACCESS: &str = "You don't have access to this page";
+
+/// A signed-in admin holding exactly `roles`; returns (user id, cookie).
+fn admin_with(h: &Harness, email: &str, roles: &[Role]) -> (i64, String) {
+    let (id, cookie) = add_admin(h, email, "Role Test", "ua");
+    let r = Roles::from_slice(roles);
+    h.db.call_blocking(move |c| store::set_roles(c, id, r)).unwrap();
+    (id, cookie)
+}
+
+async fn post_as(h: &Harness, cookie: &str, uri: &str, form: &str) -> (StatusCode, String, String) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie)
+        .body(Body::from(form.to_string()))
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let loc = resp.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default();
+    let text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    (status, loc, text)
+}
+
+#[tokio::test]
+async fn each_role_reaches_exactly_its_pages() {
+    let h = harness();
+    let cookies = [
+        ("superuser", admin_with(&h, "su@example.org", SUPER).1),
+        ("shop manager", admin_with(&h, "shop@example.org", SHOP).1),
+        ("treasurer", admin_with(&h, "treas@example.org", TREAS).1),
+        ("no role", admin_with(&h, "none@example.org", NOBODY).1),
+    ];
+    // Which of (superuser, shop manager, treasurer, no role) may open each page.
+    let pages: &[(&str, [bool; 4])] = &[
+        ("/admin", [true, true, true, true]),
+        ("/admin/account", [true, true, true, true]),
+        ("/admin/catalog", [true, true, false, false]),
+        ("/admin/catalog/new", [true, true, false, false]),
+        ("/admin/catalog/item/wreath", [true, true, false, false]),
+        ("/admin/catalog/items.csv", [true, true, false, false]),
+        ("/admin/settings", [true, true, true, false]),
+        ("/admin/orders", [true, true, true, false]),
+        ("/admin/export.csv", [true, true, true, false]),
+        ("/admin/annual-fees", [true, false, true, false]),
+        ("/admin/annual-fees.csv", [true, false, true, false]),
+        ("/admin/invoices", [true, false, true, false]),
+        ("/admin/invoices.csv", [true, false, true, false]),
+        ("/admin/scout-matching", [true, false, true, false]),
+        ("/admin/qbo-export", [true, false, true, false]),
+        ("/admin/qbo-customers", [true, false, true, false]),
+        ("/admin/qbo-products", [true, false, true, false]),
+        ("/admin/users", [true, false, false, false]),
+    ];
+    for (uri, allowed) in pages {
+        for ((who, cookie), may) in cookies.iter().zip(allowed) {
+            let (s, body) = acct_get(&h, cookie, uri).await;
+            if *may {
+                assert!(s != StatusCode::FORBIDDEN && s != StatusCode::SEE_OTHER, "{who} should open {uri}, got {s}");
+            } else {
+                assert_eq!(s, StatusCode::FORBIDDEN, "{who} must not open {uri}");
+                assert!(body.contains(NO_ACCESS), "{who} {uri}: {body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn forbidden_actions_are_refused_by_the_server_and_change_nothing() {
+    let h = harness();
+    let (_, shop) = admin_with(&h, "shop@example.org", SHOP);
+    let (_, treas) = admin_with(&h, "treas@example.org", TREAS);
+    let (other, _) = admin_with(&h, "victim@example.org", TREAS);
+    let (_, none) = admin_with(&h, "none@example.org", NOBODY);
+
+    // Security is superuser-only.
+    for cookie in [&shop, &treas, &none] {
+        let (s, _, body) = post_as(&h, cookie, "/admin/users/invite", "email=x%40example.org&display_name=X&role_superuser=1").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        let (s, _, _) = post_as(&h, cookie, &format!("/admin/users/{other}/disable"), "").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _, _) = post_as(&h, cookie, &format!("/admin/users/{other}/roles"), "role_superuser=1").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    assert!(h.db.call(|c| store::list_invitations(c)).await.unwrap().is_empty());
+    assert!(h.db.call(move |c| Ok(store::find_user(c, other)?.unwrap().disabled_at)).await.unwrap().is_none());
+    assert_eq!(h.db.call(move |c| store::user_roles(c, other)).await.unwrap(), Roles::from_slice(TREAS));
+
+    // The catalog is the shop manager's.
+    let item = "id=x&name=X&price=1&fulfillment=direct_ship&image=box.jpg&image_alt=x";
+    let (s, _, _) = post_as(&h, &treas, "/admin/catalog/new", item).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = post_as(&h, &treas, "/admin/catalog/item/wreath/delete", "confirm=1").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(shop_ids(&h).await, ["wreath", "box"]);
+
+    // Invoicing is the treasurer's.
+    let (s, _, _) = post_as(&h, &shop, "/admin/invoices", "year=2026-2027&action=clear").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = post_as(&h, &shop, "/admin/scout-matching", "year=2026-2027&action=auto").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = post_as(&h, &shop, "/admin/qbo-export", "year=2026-2027&action=generate").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // No role, no settings.
+    let (s, _, _) = post_as(&h, &none, "/admin/settings", "closes_at=2020-01-01T00:00:00Z").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(send(&h, Method::GET, "/api/catalog", None).await.1["open"].as_bool().unwrap());
+}
+
+#[tokio::test]
+async fn signed_out_requests_still_go_to_sign_in_not_403() {
+    let h = harness();
+    for uri in ["/admin/catalog", "/admin/invoices", "/admin/users"] {
+        let (s, headers, _) = admin_get(&h, uri, false).await;
+        assert_eq!((s, headers.get("location").unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin"), "{uri}");
+    }
+}
+
+/// The `href`s in the side navigation.
+fn nav_links(html: &str) -> Vec<String> {
+    let nav = html.split("<nav class=\"side\"").nth(1).unwrap().split("</nav>").next().unwrap();
+    nav.split("href=\"").skip(1).map(|p| p.split('"').next().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn the_navigation_and_overview_show_only_what_the_role_may_use() {
+    let h = harness();
+    let links = |cookie: String| {
+        let h = &h;
+        async move { nav_links(&acct_get(h, &cookie, "/admin").await.1) }
+    };
+    let has = |l: &[String], want: &str| l.iter().any(|x| x == want);
+
+    let shop = links(admin_with(&h, "shop@example.org", SHOP).1).await;
+    for want in ["/admin/catalog", "/admin/settings", "/admin/orders", "/admin/account"] {
+        assert!(has(&shop, want), "shop manager lacks {want}: {shop:?}");
+    }
+    for hidden in ["/admin/annual-fees", "/admin/invoices", "/admin/scout-matching", "/admin/qbo-export", "/admin/qbo-customers", "/admin/users"] {
+        assert!(!has(&shop, hidden), "shop manager sees {hidden}");
+    }
+
+    let treas = links(admin_with(&h, "treas@example.org", TREAS).1).await;
+    for want in ["/admin/settings", "/admin/orders", "/admin/annual-fees", "/admin/invoices", "/admin/qbo-export", "/admin/account"] {
+        assert!(has(&treas, want), "treasurer lacks {want}: {treas:?}");
+    }
+    for hidden in ["/admin/catalog", "/admin/users"] {
+        assert!(!has(&treas, hidden), "treasurer sees {hidden}");
+    }
+
+    let sup = links(admin_cookie(&h)).await;
+    for want in ["/admin/catalog", "/admin/invoices", "/admin/users"] {
+        assert!(has(&sup, want), "superuser lacks {want}");
+    }
+
+    let (_, none) = admin_with(&h, "none@example.org", NOBODY);
+    let (_, html) = acct_get(&h, &none, "/admin").await;
+    assert!(html.contains("You have no role yet"), "{html}");
+    let l = nav_links(&html);
+    assert!(has(&l, "/admin/account") && !has(&l, "/admin/orders") && !has(&l, "/admin/settings"), "{l:?}");
+
+    // The overview's money sections follow the same rules.
+    let (_, html) = acct_get(&h, &admin_with(&h, "shop2@example.org", SHOP).1, "/admin").await;
+    assert!(html.contains("Greenery sale") && !html.contains("Annual camping fees"), "{html}");
+    let (_, html) = acct_get(&h, &admin_with(&h, "treas2@example.org", TREAS).1, "/admin").await;
+    assert!(html.contains("Greenery sale") && html.contains("Annual camping fees"), "{html}");
+}
+
+#[tokio::test]
+async fn settings_sections_follow_the_role() {
+    let h = harness();
+    let (_, shop) = admin_with(&h, "shop@example.org", SHOP);
+    let (_, treas) = admin_with(&h, "treas@example.org", TREAS);
+
+    let (_, html) = acct_get(&h, &shop, "/admin/settings").await;
+    assert!(html.contains("name=\"closes_at\"") && !html.contains("name=\"fee_enabled\"") && !html.contains("name=\"qbo_enabled\""), "{html}");
+    let (_, html) = acct_get(&h, &treas, "/admin/settings").await;
+    assert!(!html.contains("name=\"closes_at\"") && html.contains("name=\"fee_enabled\"") && html.contains("name=\"qbo_enabled\""), "{html}");
+    let (_, html) = acct_get(&h, &admin_cookie(&h), "/admin/settings").await;
+    assert!(html.contains("name=\"closes_at\"") && html.contains("name=\"fee_enabled\""), "{html}");
+
+    // A shop manager saves the shop section; fee fields they slip in are ignored.
+    let shop_form = "closes_at=2026-10-30T23:59:59-04:00&delivery_note=By+scouts&local_zip_prefixes=441\
+                     &fee_enabled=1&fee_scouting_year=HACK&fee_amount=1&fee_closes_at=2027-01-31T23:59:59-05:00&fee_max_scouts=3";
+    let (s, loc, body) = post_as(&h, &shop, "/admin/settings", shop_form).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/settings?notice=settings"), "{body}");
+    assert_eq!(send(&h, Method::GET, "/api/catalog", None).await.1["delivery_note"], "By scouts");
+    let fee = send(&h, Method::GET, "/api/annual-fee", None).await.1;
+    assert_eq!((fee["scouting_year"].as_str(), fee["amount_cents"].as_i64()), (Some("2026-2027"), Some(5000)));
+
+    // A treasurer saves the fee and QuickBooks sections; a cutoff they slip in is ignored.
+    let treas_form = "closes_at=2020-01-01T00:00:00-05:00&delivery_note=HACK\
+                      &fee_enabled=1&fee_scouting_year=2026-2027&fee_amount=75&fee_closes_at=2027-01-31T23:59:59-05:00&fee_max_scouts=3\
+                      &qbo_enabled=1&qbo_terms=Net+15&qbo_first_number=1";
+    let (s, _, body) = post_as(&h, &treas, "/admin/settings", treas_form).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(send(&h, Method::GET, "/api/annual-fee", None).await.1["amount_cents"], 7500);
+    let cat = send(&h, Method::GET, "/api/catalog", None).await.1;
+    assert_eq!((cat["open"].as_bool(), cat["delivery_note"].as_str()), (Some(true), Some("By scouts")));
+
+    // Leaving the fee box unticked is how a treasurer turns the fee off.
+    let (s, _, _) = post_as(&h, &treas, "/admin/settings", "qbo_enabled=1&qbo_terms=Net+15").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(send(&h, Method::GET, "/api/annual-fee", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn superusers_change_roles_on_the_admins_page() {
+    let h = harness();
+    let me = admin_user_id(&h);
+    let (other, other_cookie) = admin_with(&h, "pat@example.org", TREAS);
+    let c = admin_cookie(&h);
+
+    let (_, html) = acct_get(&h, &c, "/admin/users").await;
+    assert!(html.contains(&format!("action=\"/admin/users/{other}/roles\"")), "{html}");
+    assert!(html.contains("name=\"role_treasurer\" value=\"1\" checked"), "{html}");
+    assert!(html.contains("name=\"role_superuser\"") && html.contains("name=\"role_shop_manager\""), "{html}");
+
+    let (s, loc) = acct_form(&h, &c, &format!("/admin/users/{other}/roles"), "role_shop_manager=1", None).await;
+    assert_eq!((s, loc.as_str()), (StatusCode::SEE_OTHER, "/admin/users?notice=roles-saved"));
+    assert_eq!(h.db.call(move |c| store::user_roles(c, other)).await.unwrap(), Roles::from_slice(SHOP));
+    // It takes effect on their next request.
+    assert_eq!(acct_get(&h, &other_cookie, "/admin/invoices").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(acct_get(&h, &other_cookie, "/admin/catalog").await.0, StatusCode::OK);
+
+    // Taking every role away is allowed (they can still sign in and see their account).
+    let (s, _) = acct_form(&h, &c, &format!("/admin/users/{other}/roles"), "", None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(h.db.call(move |c| store::user_roles(c, other)).await.unwrap().is_empty());
+
+    // A superuser cannot drop their own superuser role.
+    let (s, _) = acct_form(&h, &c, &format!("/admin/users/{me}/roles"), "role_treasurer=1", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(h.db.call(move |c| store::user_roles(c, me)).await.unwrap().contains(Role::Superuser));
+
+    // It needs a recent passkey check, like disabling, and a same-site POST.
+    make_stale(&h);
+    let (s, _) = acct_form(&h, &c, &format!("/admin/users/{other}/roles"), "role_superuser=1", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(h.db.call(move |c| store::user_roles(c, other)).await.unwrap().is_empty());
+    h.db.call_blocking(|c| c.execute("UPDATE admin_sessions SET last_verified_at = '2026-10-01T12:00:00Z'", []).map(|_| ())).unwrap();
+    let (s, _) = acct_form(&h, &c, &format!("/admin/users/{other}/roles"), "role_superuser=1", Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = acct_form(&h, &c, "/admin/users/99999/roles", "role_superuser=1", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_users_page_invite_form_offers_the_roles() {
+    let h = harness();
+    let (_, html) = acct_get(&h, &admin_cookie(&h), "/admin/users").await;
+    let form = html.split("action=\"/admin/users/invite\"").nth(1).unwrap().split("</form>").next().unwrap();
+    for name in ["role_superuser", "role_treasurer", "role_shop_manager"] {
+        assert!(form.contains(&format!("name=\"{name}\"")), "{name}: {form}");
+    }
 }

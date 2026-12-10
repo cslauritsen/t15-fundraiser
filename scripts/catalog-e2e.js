@@ -1,5 +1,6 @@
-// Real-browser, real-database check of the catalog admin (/admin/catalog, /admin/settings) and of
-// what the shop sees (/api/catalog, checkout, /images). Self-contained: it makes a temp directory
+// Real-browser, real-database check of the catalog admin (/admin/catalog, /admin/settings), of
+// what the shop sees (/api/catalog, checkout, /images), and of admin roles (who sees and may do
+// what; inviting with roles; changing roles on /admin/users and with the set-roles command). Self-contained: it makes a temp directory
 // with its own catalog.yaml, static/images and SQLite databases, runs the real binary (starting,
 // restarting and stopping it), enrolls an admin with Chromium's virtual authenticator, drives the
 // pages like a person would, and checks the results in the browser, through the API and directly
@@ -117,10 +118,15 @@ async function withAuthenticator(context, page) {
   });
 }
 
-/** Creates an admin with `invite-admin` against `db` and enrolls a passkey in `page`. */
-async function enroll(page, db, email) {
-  const out = execFileSync(BIN, ['invite-admin', email], { env: env(db, '/nonexistent') }).toString();
-  const link = out.match(/http:\/\/\S+/)[0];
+/** Creates an admin with `invite-admin` (a superuser unless `args` says `--role ...`) against
+ * `db` and enrolls a passkey in `page`. */
+async function enroll(page, db, email, args = []) {
+  const out = execFileSync(BIN, ['invite-admin', email, ...args], { env: env(db, '/nonexistent') }).toString();
+  await enrollLink(page, out.match(/http:\/\/\S+/)[0], email);
+}
+
+/** Opens an invitation link in `page` and creates the passkey. */
+async function enrollLink(page, link, email) {
   await page.goto(link);
   await page.locator('form[data-passkey-register] [type=submit]').click();
   await page.waitForFunction(() => /[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}/.test(document.body.innerText), null, { timeout: 15000 });
@@ -476,6 +482,140 @@ async function unconfigured(browser) {
   await ctx.close();
 }
 
+// ---- Scenario 3: roles ----------------------------------------------------------------------------
+
+/** The hrefs in the side navigation. */
+async function navLinks(page) {
+  return page.locator('nav.side a').evaluateAll(as => as.map(a => a.getAttribute('href')));
+}
+/** Whether each of `paths` opens (true) or is refused with the no-access page (false). */
+async function reach(page, paths) {
+  const out = {};
+  for (const p of paths) {
+    const r = await page.goto(p);
+    out[p] = r.status() === 403 ? ((await text(page)).includes("You don't have access") ? false : 'other 403') : r.status() < 400;
+  }
+  return out;
+}
+async function newAdminPage(browser) {
+  const ctx = await browser.newContext({ baseURL: BASE });
+  const page = await ctx.newPage();
+  page.on('pageerror', e => console.log('PAGEERROR', e.message));
+  await withAuthenticator(ctx, page);
+  return page;
+}
+const PAGES = ['/admin/catalog', '/admin/settings', '/admin/orders', '/admin/annual-fees', '/admin/invoices', '/admin/qbo-export', '/admin/users'];
+const expectReach = (allowed) => Object.fromEntries(PAGES.map(p => [p, allowed.includes(p)]));
+
+async function roles(browser) {
+  const DB = 'roles.db';
+  fs.writeFileSync(path.join(DIR, 'catalog.yaml'), SEED);
+  await start(DB, path.join(DIR, 'catalog.yaml'));
+
+  // -- The first admin comes from the CLI and is a superuser.
+  const sup = await newAdminPage(browser);
+  await enroll(sup, DB, 'super@example.org');
+  ok((await text(sup)).includes('Roles: Superuser.'), 'the CLI makes a superuser by default');
+  ok(JSON.stringify(await reach(sup, PAGES)) === JSON.stringify(expectReach(PAGES)), 'a superuser opens every page', JSON.stringify(await reach(sup, PAGES)));
+  ok(sql(DB, "SELECT roles FROM admin_users WHERE email='super@example.org'")[0][0] === 'superuser', 'the database stores the superuser role');
+
+  // -- A shop manager, invited from the CLI with --role.
+  const shopPage = await newAdminPage(browser);
+  await enroll(shopPage, DB, 'shop@example.org', ['--role', 'shop_manager']);
+  let nav = await navLinks(shopPage);
+  ok(['/admin/catalog', '/admin/settings', '/admin/orders', '/admin/account'].every(h => nav.includes(h))
+     && !['/admin/annual-fees', '/admin/invoices', '/admin/qbo-export', '/admin/qbo-customers', '/admin/users'].some(h => nav.includes(h)),
+    'a shop manager\'s menu offers the shop and orders, not money or admins', JSON.stringify(nav));
+  ok(!(await text(shopPage)).includes('Annual camping fees'), 'a shop manager\'s overview leaves out the annual fees');
+  let got = await reach(shopPage, PAGES);
+  ok(JSON.stringify(got) === JSON.stringify(expectReach(['/admin/catalog', '/admin/settings', '/admin/orders'])),
+    'a shop manager is refused the money pages and the admins page', JSON.stringify(got));
+  await shopPage.goto('/admin/invoices');
+  await snap(shopPage, 'no-access');
+  let r = await shopPage.request.post('/admin/qbo-export', { form: { year: '2026-2027', action: 'generate' }, headers: { Origin: BASE } });
+  ok(r.status() === 403, 'the server refuses a shop manager\'s QuickBooks POST too, not just the menu', r.status());
+  r = await shopPage.request.post('/admin/users/invite', { form: { email: 'x@example.org', display_name: 'X', role_superuser: '1' }, headers: { Origin: BASE } });
+  ok(r.status() === 403 && sql(DB, "SELECT count(*) FROM admin_invitations WHERE email='x@example.org'")[0][0] === 0,
+    'a shop manager cannot invite (or make) a superuser');
+  await shopPage.goto('/admin/settings');
+  ok((await shopPage.locator('[name=closes_at]').count()) === 1 && (await shopPage.locator('[name=fee_enabled]').count()) === 0
+     && (await shopPage.locator('[name=qbo_enabled]').count()) === 0, 'a shop manager\'s settings page has only the shop section');
+  await snap(shopPage, 'settings-shop-manager');
+  await shopPage.fill('[name=delivery_note]', 'From the shop manager');
+  await submit(shopPage, 'form[action="/admin/settings"]');
+  ok((await shop(shopPage)).delivery_note === 'From the shop manager' && (await (await shopPage.request.get('/api/annual-fee')).json()).amount_cents === 25000,
+    'a shop manager saves the shop section and the fee is untouched');
+
+  // -- A treasurer, invited on the web by the superuser.
+  await sup.goto('/admin/users');
+  const inv = 'form[action="/admin/users/invite"]';
+  await sup.fill(`${inv} input[name=email]`, 'treasurer@example.org');
+  await sup.fill(`${inv} input[name=display_name]`, 'Tess Treasurer');
+  await submit(sup, inv);
+  ok((await text(sup)).includes('Choose at least one role'), 'the invitation form needs a role');
+  await sup.goto('/admin/users');
+  await sup.fill(`${inv} input[name=email]`, 'treasurer@example.org');
+  await sup.fill(`${inv} input[name=display_name]`, 'Tess Treasurer');
+  await sup.check(`${inv} input[name=role_treasurer]`);
+  await snap(sup, 'invite-with-roles');
+  await submit(sup, inv);
+  ok((await text(sup)).includes('Roles: Treasurer.'), 'the invitation link page names the roles');
+  const link = await sup.inputValue('#link');
+  const tres = await newAdminPage(browser);
+  await enrollLink(tres, link, 'treasurer@example.org');
+  nav = await navLinks(tres);
+  ok(['/admin/settings', '/admin/orders', '/admin/annual-fees', '/admin/invoices', '/admin/qbo-export'].every(h => nav.includes(h))
+     && !['/admin/catalog', '/admin/users'].some(h => nav.includes(h)), 'a treasurer\'s menu offers money and orders, not the catalog or admins', JSON.stringify(nav));
+  got = await reach(tres, PAGES);
+  ok(JSON.stringify(got) === JSON.stringify(expectReach(['/admin/settings', '/admin/orders', '/admin/annual-fees', '/admin/invoices', '/admin/qbo-export'])),
+    'a treasurer is refused the catalog and the admins page', JSON.stringify(got));
+  await tres.goto('/admin/settings');
+  ok((await tres.locator('[name=closes_at]').count()) === 0 && (await tres.locator('[name=fee_enabled]').count()) === 1,
+    'a treasurer\'s settings page has only the fee and QuickBooks sections');
+  await tres.fill('[name=fee_amount]', '275');
+  await submit(tres, 'form[action="/admin/settings"]');
+  ok((await (await tres.request.get('/api/annual-fee')).json()).amount_cents === 27500 && (await shop(tres)).delivery_note === 'From the shop manager',
+    'a treasurer saves the fee and the shop section is untouched');
+
+  // -- The superuser changes roles on /admin/users; it applies on the next page.
+  const shopId = sql(DB, "SELECT id FROM admin_users WHERE email='shop@example.org'")[0][0];
+  const rolesForm = id => `form[action="/admin/users/${id}/roles"]`;
+  await sup.goto('/admin/users');
+  ok(await sup.isChecked(`${rolesForm(shopId)} [name=role_shop_manager]`), 'the admins page shows each admin\'s roles');
+  await sup.check(`${rolesForm(shopId)} [name=role_treasurer]`);
+  await submit(sup, rolesForm(shopId));
+  ok((await text(sup)).includes('Roles saved.') && sql(DB, `SELECT roles FROM admin_users WHERE id=${shopId}`)[0][0] === 'treasurer,shop_manager',
+    'a superuser adds a role');
+  got = await reach(shopPage, ['/admin/invoices', '/admin/catalog']);
+  ok(got['/admin/invoices'] === true && got['/admin/catalog'] === true, 'with both roles they get both sets of pages', JSON.stringify(got));
+  await sup.goto('/admin/users');
+  await sup.uncheck(`${rolesForm(shopId)} [name=role_treasurer]`);
+  await sup.uncheck(`${rolesForm(shopId)} [name=role_shop_manager]`);
+  await submit(sup, rolesForm(shopId));
+  await shopPage.goto('/admin');
+  ok((await text(shopPage)).includes('You have no role yet'), 'an admin whose roles are all taken away is told so');
+  nav = await navLinks(shopPage);
+  ok(JSON.stringify(nav) === '["/admin","/admin/account"]', 'and their menu has only the overview and their account', JSON.stringify(nav));
+  got = await reach(shopPage, PAGES);
+  ok(Object.values(got).every(v => v === false), 'and every other page refuses them', JSON.stringify(got));
+
+  const supId = sql(DB, "SELECT id FROM admin_users WHERE email='super@example.org'")[0][0];
+  await sup.goto('/admin/users');
+  await sup.uncheck(`${rolesForm(supId)} [name=role_superuser]`);
+  await submit(sup, rolesForm(supId));
+  ok((await text(sup)).includes('You cannot remove your own superuser role') && sql(DB, `SELECT roles FROM admin_users WHERE id=${supId}`)[0][0] === 'superuser',
+    'a superuser cannot drop their own superuser role');
+
+  // -- The set-roles command (for admins who predate roles, or when no superuser is left).
+  const out = execFileSync(BIN, ['set-roles', 'shop@example.org', 'shop_manager'], { env: env(DB, '/nonexistent') }).toString();
+  ok(out.includes('now has: Shop manager'), 'set-roles reports the new roles', out);
+  ok((await reach(shopPage, ['/admin/catalog']))['/admin/catalog'] === true, 'set-roles takes effect on the next page');
+  let failed = false;
+  try { execFileSync(BIN, ['set-roles', 'shop@example.org', 'root'], { env: env(DB, '/nonexistent'), stdio: 'pipe' }); } catch (_) { failed = true; }
+  ok(failed && sql(DB, "SELECT roles FROM admin_users WHERE email='shop@example.org'")[0][0] === 'shop_manager', 'set-roles refuses an unknown role and changes nothing');
+  await stop();
+}
+
 (async () => {
   if (!fs.existsSync(BIN)) throw new Error(`no binary at ${BIN}: run cargo build -p t15-fundraiser (or set T15_BIN)`);
   console.log(`work dir: ${DIR}`);
@@ -483,6 +623,7 @@ async function unconfigured(browser) {
   try {
     await seeded(browser);
     await unconfigured(browser);
+    await roles(browser);
   } finally {
     await stop();
     await browser.close();

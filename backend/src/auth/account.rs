@@ -7,6 +7,7 @@
 
 use super::ceremony::RegistrationUser;
 use super::store::{self, InvitationStatus, RemovePasskey};
+use super::roles::{Role, Roles};
 use super::{AdminSession, session};
 use crate::AppState;
 use crate::admin::{admin_shell, foreign_origin, html_escape, local_date};
@@ -36,6 +37,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/users", get(users_page))
         .route("/admin/users/{id}/disable", post(user_disable))
         .route("/admin/users/{id}/enable", post(user_enable))
+        .route("/admin/users/{id}/roles", post(user_roles))
 }
 
 /// The JSON ceremony endpoints' version of the step-up refusal; the page's script reads
@@ -63,6 +65,12 @@ fn auth_page(title: &str, body: &str) -> Response {
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
+    resp
+}
+
+fn auth_page_with_status(status: StatusCode, title: &str, body: &str) -> Response {
+    let mut resp = auth_page(title, body);
+    *resp.status_mut() = status;
     resp
 }
 
@@ -98,6 +106,7 @@ fn notice_for(code: &str, remaining_codes: i64) -> Option<(bool, String)> {
         "user-disabled" => (false, "Admin disabled and signed out everywhere.".into()),
         "user-enabled" => (false, "Admin re-enabled.".into()),
         "self-disable" => (true, "You cannot disable yourself.".into()),
+        "roles-saved" => (false, "Roles saved. They apply from the admin's next page.".into()),
         "user-missing" => (true, "No such admin, or nothing to change.".into()),
         _ => return None,
     })
@@ -456,8 +465,13 @@ async fn users_page(State(st): State<AppState>, me: AdminSession, Query(q): Quer
         } else {
             format!("<form method=\"post\" action=\"/admin/users/{}/disable\" data-step-up><button class=\"btn-danger\" type=\"submit\">Disable</button></form>", u.id)
         };
+        let roles = format!(
+            "<form method=\"post\" action=\"/admin/users/{}/roles\" data-step-up class=\"roles\">{}<button type=\"submit\">Save roles</button></form>",
+            u.id,
+            role_checkboxes(u.roles),
+        );
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td><td>{}</td><td>{status}</td><td>{action}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{roles}</td><td>{}</td><td class=\"n\">{}</td><td>{}</td><td>{status}</td><td>{action}</td></tr>",
             html_escape(&u.display_name),
             html_escape(&u.email),
             local_date(&u.created_at, off),
@@ -481,8 +495,9 @@ async fn users_page(State(st): State<AppState>, me: AdminSession, Query(q): Quer
             InvitationStatus::Expired => ("Expired", String::new()),
         };
         irows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{label}</td><td>{action}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{label}</td><td>{action}</td></tr>",
             html_escape(&i.email),
+            html_escape(&i.roles.describe()),
             html_escape(&i.created_by),
             local_date(&i.created_at, off),
             local_date(&i.expires_at, off),
@@ -491,23 +506,94 @@ async fn users_page(State(st): State<AppState>, me: AdminSession, Query(q): Quer
     let invitations_html = if irows.is_empty() {
         "<p>No invitations.</p>".to_string()
     } else {
-        format!("<div class=\"scroll\"><table><tr><th>Email</th><th>Invited by</th><th>Created</th><th>Expires</th><th>Status</th><th></th></tr>{irows}</table></div>")
+        format!("<div class=\"scroll\"><table><tr><th>Email</th><th>Roles</th><th>Invited by</th><th>Created</th><th>Expires</th><th>Status</th><th></th></tr>{irows}</table></div>")
     };
 
     let body = format!(
         "<p><a href=\"/admin\">Back to admin</a></p><h1>Admins</h1>{notice}\
-         <div class=\"scroll\"><table><tr><th>Name</th><th>Email</th><th>Added</th><th>Passkeys</th><th>Last sign-in</th><th>Status</th><th></th></tr>{rows}</table></div>\
+         <div class=\"scroll\"><table><tr><th>Name</th><th>Email</th><th>Roles</th><th>Added</th><th>Passkeys</th><th>Last sign-in</th><th>Status</th><th></th></tr>{rows}</table></div>\
          <h2>Invite an admin</h2>\
          <form method=\"post\" action=\"/admin/users/invite\" data-step-up>\
          <p><label>Email <input type=\"email\" name=\"email\" required></label></p>\
          <p><label>Name <input name=\"display_name\" required maxlength=\"80\"></label></p>\
+         <fieldset><legend>Roles (at least one)</legend>{invite_roles}</fieldset>\
+         {role_help}\
          <p class=\"alert\">Inviting the email of an existing admin replaces their passkeys and recovery codes and signs them out everywhere.</p>\
          <button class=\"btn-primary\" type=\"submit\">Create invitation</button></form>\
          <h2>Invitations</h2>{invitations_html}\
          <script src=\"/admin/webauthn.js\" defer></script>",
         notice = notice_html(q.notice.as_deref(), 0),
+        invite_roles = role_checkboxes(Roles::default()),
+        role_help = ROLE_HELP,
     );
     auth_page("Admins", &body)
+}
+
+/// What each role may do, under the invitation form.
+const ROLE_HELP: &str = "<p><small><strong>Superuser</strong>: everything, including this page. \
+<strong>Treasurer</strong>: annual fees, invoicing, QuickBooks, TroopTrack, the fee and QuickBooks settings, order reports. \
+<strong>Shop manager</strong>: catalog items and images, the shop settings, order reports.</small></p>";
+
+/// One checkbox per role, `role_<key>`, ticked for the roles in `current`.
+fn role_checkboxes(current: Roles) -> String {
+    Role::ALL
+        .iter()
+        .map(|r| {
+            format!(
+                "<label><input type=\"checkbox\" name=\"role_{}\" value=\"1\"{}> {}</label> ",
+                r.key(),
+                if current.contains(*r) { " checked" } else { "" },
+                r.label()
+            )
+        })
+        .collect()
+}
+
+/// Replaces another admin's roles (or adds to your own). Superuser-only by `require_role`;
+/// needs a recent passkey check like the other changes on this page. A superuser cannot drop
+/// their own superuser role, so there is always someone left who can manage admins.
+async fn user_roles(
+    State(st): State<AppState>,
+    me: AdminSession,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    if foreign_origin(&st, &headers) {
+        return refused();
+    }
+    if !session::require_recent_verification(&me, (st.now)()) {
+        return super::sign_in::step_up_required_response();
+    }
+    let roles = Roles::from_form(&form);
+    if id == me.user_id && !roles.contains(Role::Superuser) {
+        return auth_page_with_status(
+            StatusCode::CONFLICT,
+            "Roles not changed",
+            "<h1>Roles not changed</h1><p class=\"alert\">You cannot remove your own superuser role. \
+             Ask another superuser, so that someone can always manage admins.</p><p><a href=\"/admin/users\">Back to admins</a></p>",
+        );
+    }
+    let result = st
+        .db
+        .call(move |c| {
+            let target = store::find_user(c, id)?;
+            if target.is_some() {
+                store::set_roles(c, id, roles)?;
+            }
+            Ok(target)
+        })
+        .await;
+    match result {
+        Ok(Some(t)) => {
+            tracing::info!(email = me.email, target = t.email, from = t.roles.as_db_str(), to = roles.as_db_str(), "admin roles changed");
+            users_redirect("roles-saved")
+        }
+        Ok(None) => {
+            auth_page_with_status(StatusCode::NOT_FOUND, "No such admin", "<h1>No such admin</h1><p><a href=\"/admin/users\">Back to admins</a></p>")
+        }
+        Err(e) => server_error("change admin roles", e),
+    }
 }
 
 async fn user_disable(State(st): State<AppState>, me: AdminSession, headers: HeaderMap, Path(id): Path<i64>) -> Response {

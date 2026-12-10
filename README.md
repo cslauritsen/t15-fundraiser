@@ -105,9 +105,13 @@ restore from before an enrollment loses that enrollment.
                                  annual camping fee payments (one row per scout) as CSV on stdout
     t15-fundraiser check-catalog validate catalog.yaml (incl. the annual_fee block), list items;
                                  the file only seeds an empty database (see "Catalog" below)
-    t15-fundraiser invite-admin <email> [--name "Display Name"]
+    t15-fundraiser invite-admin <email> [--name "Display Name"] [--role R]...
                                  print a single-use link that lets that person create a passkey
-                                 and become an admin (see "Admin sign-in (passkeys)" below)
+                                 and become an admin; a superuser unless --role says otherwise
+                                 (see "Admin sign-in (passkeys)" and "Admin roles" below)
+    t15-fundraiser set-roles <email> <role>...
+                                 replace an existing admin's roles (superuser, treasurer,
+                                 shop_manager), e.g. for admins who predate roles
 
 ## Admin sign-in (passkeys)
 
@@ -122,11 +126,11 @@ email. The full design is in `prompts/passkey_auth.prompt.md`.
 only `BASE_URL`, `DATABASE_PATH` and optionally `INVITE_TTL_HOURS`, not the Stripe settings. Open
 the printed link, create a passkey, and save the ten recovery codes shown on the next page.
 
-**Inviting others.** Any admin can open `/admin/users`, enter an email and a name, and copy the
-link shown. The link is shown once (only a hash is stored), works once, and expires after
+**Inviting others.** A superuser opens `/admin/users`, enters an email and a name, ticks at least
+one role (see "Admin roles" below), and copies the link shown. The link is shown once (only a hash is stored), works once, and expires after
 `INVITE_TTL_HOURS` (default 72, 1 to 720). Send it yourself. The invitee opens it, creates a
 passkey and gets their own recovery codes; opening the link does not use it up, only creating the
-passkey does. Revoke a pending invitation from the same page. Admins are all equal.
+passkey does. Revoke a pending invitation from the same page.
 
 **Recovery codes.** Each admin gets ten single-use codes, shown once after enrolling and after
 regenerating them on `/admin/account` (regenerating replaces the whole set). If you lose your
@@ -139,7 +143,7 @@ removed), regenerate recovery codes, and see your sessions (browser, when, how y
 revoke buttons and "sign out everywhere else". Sessions do not expire by time: they last until you
 sign out (a POST button on `/admin`), revoke them, or an admin disables you.
 
-**Step-up.** Inviting, disabling or re-enabling an admin, revoking an invitation, adding or
+**Step-up.** Inviting, disabling or re-enabling an admin, changing an admin's roles, revoking an invitation, adding or
 removing a passkey and regenerating recovery codes need a passkey check within the last 10
 minutes. Signing in counts; otherwise the page asks you to confirm with your passkey and you
 repeat the action.
@@ -149,10 +153,40 @@ history of who did what stays intact). Disabling ends their sessions at once and
 and recovery-code sign-in; re-enabling brings back their passkeys and codes. You cannot disable
 yourself, so one active admin always remains.
 
-**Locked out.** Ask another admin to invite your email again from `/admin/users`: accepting that
+**Locked out.** Ask a superuser to invite your email again from `/admin/users`: accepting that
 invitation replaces your passkeys and recovery codes and signs you out everywhere (the form says
-so). If no admin can get in, use the CLI: `invite-admin <email>` prints a link, and for a disabled
-admin it also re-enables them.
+so), and gives you the roles ticked on the new invitation. If no superuser can get in, use the
+CLI: `invite-admin <email>` prints a link (for a superuser, unless `--role` says otherwise), and
+for a disabled admin it also re-enables them.
+
+## Admin roles
+
+Every admin holds zero or more roles, and may do what any of their roles allows:
+
+| Role | Pages |
+|---|---|
+| **Superuser** | everything, including `/admin/users` (admins, invitations, roles) |
+| **Treasurer** | annual fees, campout invoices, scout matching, QuickBooks export/customers/products, households, TroopTrack sync and members; the annual fee and QuickBooks sections of `/admin/settings`; greenery orders and their CSV |
+| **Shop manager** | `/admin/catalog` (items, images, CSV import/export); the shop section of `/admin/settings`; greenery orders and their CSV |
+
+Every signed-in admin, with or without roles, can use the overview and their own
+`/admin/account`. The server checks the role on every `/admin` request before the page's code runs
+(`require_role` in `backend/src/auth/mod.rs`, with the path table in `backend/src/auth/roles.rs`)
+and answers **403 "You don't have access to this page"**; a path missing from that table is
+superuser-only. The menu, the overview and the settings form show only what the viewer's roles
+allow, and a settings POST ignores fields from sections the admin may not change.
+
+Only a superuser can invite (every invitation needs at least one role) or change roles, with the
+checkboxes on `/admin/users`; a change applies on the admin's next page. A superuser cannot remove
+their own superuser role, so someone can always manage admins.
+
+**Upgrading.** Admins who existed before roles have **none**: they can sign in but see only their
+account. Give the first of them their roles from the shell, then manage the rest on `/admin/users`:
+
+    docker exec <container> t15-fundraiser set-roles you@example.org superuser
+
+`set-roles` needs only `DATABASE_PATH`; it takes one or more roles (`superuser`, `treasurer`,
+`shop_manager`) and replaces what the admin had.
 
 **Passkeys are bound to the domain.** The host in `BASE_URL` is the WebAuthn relying-party ID, so
 the sandbox and live sites have separate passkeys, and changing the live domain later invalidates
@@ -172,7 +206,8 @@ changing anything in `backend/src/auth/` or the admin pages' headers.
 
 ## Catalog
 
-The catalog (items and shop settings) lives in the database and is edited by any admin, with
+The catalog (items and shop settings) lives in the database and is edited by shop managers (the money sections of the settings by
+treasurers; superusers do both), with
 changes live at once (no restart):
 
 - **`/admin/catalog`**: the items in display order with what each shows right now; add, edit
@@ -216,7 +251,9 @@ and SQLite files), runs the real binary, enrolls an admin with Chromium's virtua
 and drives every catalog function through the pages: the seed and the item windows as the shop
 and checkout see them, adding, editing and deleting items, refused changes, image upload, CSV
 download and import (merge, replace, bad files), the settings, and a restart that must serve
-exactly what was edited. It checks the results in the page, through the API and in the database
+exactly what was edited. A third scenario checks roles: what a superuser, a shop manager, a
+treasurer and an admin with no role see and are refused, inviting with roles, changing roles on
+`/admin/users`, and `set-roles`. It checks the results in the page, through the API and in the database
 file. Run `cargo build -p t15-fundraiser && node scripts/catalog-e2e.js` (needs `playwright` and
 `python3`); it exits non-zero on any failure and, with `E2E_KEEP=1`, keeps its screenshots and
 server logs.

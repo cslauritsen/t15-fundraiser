@@ -5,6 +5,7 @@
 //! are `db::ts` strings, which sort lexicographically, so "expired" is a string comparison done
 //! in SQL. Tokens and codes are never stored or logged: only their SHA-256 hex digest.
 
+use crate::auth::roles::Roles;
 use crate::db::ts;
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
@@ -87,6 +88,7 @@ pub struct AdminUser {
     pub created_at: String,
     pub disabled_at: Option<String>,
     pub disabled_by: Option<String>,
+    pub roles: Roles,
 }
 
 impl AdminUser {
@@ -95,7 +97,7 @@ impl AdminUser {
     }
 }
 
-const USER_COLS: &str = "id, webauthn_id, email, display_name, created_at, disabled_at, disabled_by";
+const USER_COLS: &str = "id, webauthn_id, email, display_name, created_at, disabled_at, disabled_by, roles";
 
 fn user_from_row(r: &Row) -> rusqlite::Result<AdminUser> {
     Ok(AdminUser {
@@ -106,6 +108,7 @@ fn user_from_row(r: &Row) -> rusqlite::Result<AdminUser> {
         created_at: r.get(4)?,
         disabled_at: r.get(5)?,
         disabled_by: r.get(6)?,
+        roles: Roles::parse(&r.get::<_, String>(7)?),
     })
 }
 
@@ -144,12 +147,12 @@ pub struct UserSummary {
 /// All admins, oldest first, for the users page.
 pub fn list_users(conn: &Connection) -> rusqlite::Result<Vec<UserSummary>> {
     let mut stmt = conn.prepare(
-        "SELECT u.id, u.webauthn_id, u.email, u.display_name, u.created_at, u.disabled_at, u.disabled_by,
+        "SELECT u.id, u.webauthn_id, u.email, u.display_name, u.created_at, u.disabled_at, u.disabled_by, u.roles,
                 (SELECT COUNT(*) FROM admin_passkeys p WHERE p.user_id = u.id),
                 (SELECT MAX(s.created_at) FROM admin_sessions s WHERE s.user_id = u.id)
          FROM admin_users u ORDER BY u.id",
     )?;
-    stmt.query_map([], |r| Ok(UserSummary { user: user_from_row(r)?, passkey_count: r.get(7)?, last_sign_in: r.get(8)? }))?
+    stmt.query_map([], |r| Ok(UserSummary { user: user_from_row(r)?, passkey_count: r.get(8)?, last_sign_in: r.get(9)? }))?
         .collect()
 }
 
@@ -175,6 +178,22 @@ pub fn enable_user(conn: &Connection, user_id: i64) -> rusqlite::Result<bool> {
         [user_id],
     )?;
     Ok(n == 1)
+}
+
+/// Replaces an admin's roles. False if there is no such admin.
+pub fn set_roles(conn: &Connection, user_id: i64, roles: Roles) -> rusqlite::Result<bool> {
+    Ok(conn.execute("UPDATE admin_users SET roles = ?2 WHERE id = ?1", params![user_id, roles.as_db_str()])? == 1)
+}
+
+/// An admin's roles (none for an unknown id).
+pub fn user_roles(conn: &Connection, user_id: i64) -> rusqlite::Result<Roles> {
+    let r: Option<String> = conn.query_row("SELECT roles FROM admin_users WHERE id = ?1", [user_id], |r| r.get(0)).optional()?;
+    Ok(r.map(|r| Roles::parse(&r)).unwrap_or_default())
+}
+
+/// The roles an invitation will give.
+pub fn invitation_roles(conn: &Connection, invitation_id: i64) -> rusqlite::Result<Roles> {
+    Ok(find_invitation(conn, invitation_id)?.map(|i| i.roles).unwrap_or_default())
 }
 
 /// Wipes an existing admin's credentials and sessions, for accepting a recovery invitation
@@ -345,6 +364,7 @@ pub struct Invitation {
     pub used_at: Option<String>,
     pub revoked_at: Option<String>,
     pub revoked_by: Option<String>,
+    pub roles: Roles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,7 +389,7 @@ impl Invitation {
     }
 }
 
-const INVITATION_COLS: &str = "id, email, display_name, created_by, created_at, expires_at, used_at, revoked_at, revoked_by";
+const INVITATION_COLS: &str = "id, email, display_name, created_by, created_at, expires_at, used_at, revoked_at, revoked_by, roles";
 
 fn invitation_from_row(r: &Row) -> rusqlite::Result<Invitation> {
     Ok(Invitation {
@@ -382,11 +402,13 @@ fn invitation_from_row(r: &Row) -> rusqlite::Result<Invitation> {
         used_at: r.get(6)?,
         revoked_at: r.get(7)?,
         revoked_by: r.get(8)?,
+        roles: Roles::parse(&r.get::<_, String>(9)?),
     })
 }
 
 /// Creates an invitation and revokes any earlier pending one for the same email (revoked by
 /// `created_by`), so only the newest link works. `token_hash` is `hash_token` of the link token.
+#[allow(clippy::too_many_arguments)]
 pub fn create_invitation(
     conn: &mut Connection,
     token_hash: &str,
@@ -395,6 +417,7 @@ pub fn create_invitation(
     created_by: &str,
     now: DateTime<Utc>,
     ttl: Duration,
+    roles: Roles,
 ) -> rusqlite::Result<i64> {
     let tx = conn.transaction()?;
     tx.execute(
@@ -403,9 +426,9 @@ pub fn create_invitation(
         params![email, ts(now), created_by],
     )?;
     tx.execute(
-        "INSERT INTO admin_invitations (token_hash, email, display_name, created_by, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![token_hash, email, display_name, created_by, ts(now), ts(now + ttl)],
+        "INSERT INTO admin_invitations (token_hash, email, display_name, created_by, created_at, expires_at, roles)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![token_hash, email, display_name, created_by, ts(now), ts(now + ttl), roles.as_db_str()],
     )?;
     let id = tx.last_insert_rowid();
     tx.commit()?;
@@ -472,6 +495,7 @@ pub struct ActiveSession {
     pub email: String,
     pub display_name: String,
     pub last_verified_at: String,
+    pub roles: Roles,
     /// True when `last_seen_at` was just rewritten, so the cookie should be reissued.
     pub touched: bool,
 }
@@ -503,19 +527,19 @@ pub fn create_session(conn: &Connection, token_hash: &str, user_id: i64, signed_
 pub fn lookup_session(conn: &Connection, token_hash: &str, now: DateTime<Utc>) -> rusqlite::Result<Option<ActiveSession>> {
     let row = conn
         .query_row(
-            "SELECT s.id, s.user_id, u.email, u.display_name, s.last_seen_at, s.last_verified_at
+            "SELECT s.id, s.user_id, u.email, u.display_name, s.last_seen_at, s.last_verified_at, u.roles
              FROM admin_sessions s JOIN admin_users u ON u.id = s.user_id
              WHERE s.token_hash = ?1 AND s.revoked_at IS NULL AND u.disabled_at IS NULL",
             [token_hash],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?)),
         )
         .optional()?;
-    let Some((session_id, user_id, email, display_name, last_seen_at, last_verified_at)) = row else {
+    let Some((session_id, user_id, email, display_name, last_seen_at, last_verified_at, roles)) = row else {
         return Ok(None);
     };
     let touched = last_seen_at < ts(now - TOUCH_INTERVAL)
         && conn.execute("UPDATE admin_sessions SET last_seen_at = ?2 WHERE id = ?1 AND revoked_at IS NULL", params![session_id, ts(now)])? == 1;
-    Ok(Some(ActiveSession { session_id, user_id, email, display_name, last_verified_at, touched }))
+    Ok(Some(ActiveSession { session_id, user_id, email, display_name, last_verified_at, roles: Roles::parse(&roles), touched }))
 }
 
 /// Records a fresh passkey check (step-up) on a session.
@@ -830,16 +854,16 @@ mod tests {
     fn invitations_expire_revoke_and_supersede() {
         let mut c = conn();
         let ttl = Duration::hours(72);
-        let i1 = create_invitation(&mut c, "t1", "n@x", "New", "cli", t0(), ttl).unwrap();
+        let i1 = create_invitation(&mut c, "t1", "n@x", "New", "cli", t0(), ttl, Roles::default()).unwrap();
         let inv = find_pending_invitation(&c, "t1", t0()).unwrap().unwrap();
         assert_eq!((inv.id, inv.email.as_str(), inv.status(t0())), (i1, "n@x", InvitationStatus::Pending));
         // A newer invitation for the same email supersedes it.
-        let i2 = create_invitation(&mut c, "t2", "n@x", "New", "boss@x", t0(), ttl).unwrap();
+        let i2 = create_invitation(&mut c, "t2", "n@x", "New", "boss@x", t0(), ttl, Roles::default()).unwrap();
         let old = find_invitation(&c, i1).unwrap().unwrap();
         assert_eq!((old.status(t0()), old.revoked_by.as_deref()), (InvitationStatus::Revoked, Some("boss@x")));
         assert!(find_pending_invitation(&c, "t1", t0()).unwrap().is_none());
         // Other emails are unaffected.
-        let i3 = create_invitation(&mut c, "t3", "m@x", "M", "cli", t0(), ttl).unwrap();
+        let i3 = create_invitation(&mut c, "t3", "m@x", "M", "cli", t0(), ttl, Roles::default()).unwrap();
         assert!(find_pending_invitation(&c, "t3", t0()).unwrap().is_some());
         assert!(revoke_invitation(&c, i3, "boss@x", t0()).unwrap());
         assert!(!revoke_invitation(&c, i3, "boss@x", t0()).unwrap());
@@ -856,7 +880,7 @@ mod tests {
     #[test]
     fn an_invitation_is_consumed_exactly_once() {
         let mut c = conn();
-        let id = create_invitation(&mut c, "t1", "n@x", "New", "cli", t0(), Duration::hours(1)).unwrap();
+        let id = create_invitation(&mut c, "t1", "n@x", "New", "cli", t0(), Duration::hours(1), Roles::default()).unwrap();
         assert!(consume_invitation(&c, id, t0()).unwrap());
         assert!(!consume_invitation(&c, id, t0()).unwrap());
         assert_eq!(find_invitation(&c, id).unwrap().unwrap().status(t0()), InvitationStatus::Used);
@@ -867,7 +891,7 @@ mod tests {
     async fn two_concurrent_accepts_of_one_invitation_cannot_both_win() {
         let db = Db::open_in_memory().unwrap();
         let id = db
-            .call(|c| create_invitation(c, "t1", "n@x", "New", "cli", t0(), Duration::hours(1)))
+            .call(|c| create_invitation(c, "t1", "n@x", "New", "cli", t0(), Duration::hours(1), Roles::default()))
             .await
             .unwrap();
         let db = Arc::new(db);
@@ -917,9 +941,9 @@ mod tests {
         let stale = create_challenge(&c, "register", None, None, "{}", t0()).unwrap();
         record_recovery_failure(&c, "a@x", t0()).unwrap();
         let ttl = Duration::hours(1);
-        let used = create_invitation(&mut c, "t1", "n@x", "N", "cli", t0(), ttl).unwrap();
+        let used = create_invitation(&mut c, "t1", "n@x", "N", "cli", t0(), ttl, Roles::default()).unwrap();
         consume_invitation(&c, used, t0()).unwrap();
-        let fresh_inv = create_invitation(&mut c, "t2", "m@x", "M", "cli", t0() + Duration::days(29), ttl).unwrap();
+        let fresh_inv = create_invitation(&mut c, "t2", "m@x", "M", "cli", t0() + Duration::days(29), ttl, Roles::default()).unwrap();
         let later = t0() + Duration::days(31);
         create_challenge(&c, "register", None, None, "{}", later).unwrap();
         let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
