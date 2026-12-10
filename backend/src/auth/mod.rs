@@ -15,6 +15,7 @@
 pub mod account;
 pub mod ceremony;
 pub mod invite;
+pub mod roles;
 pub mod session;
 pub mod sign_in;
 pub mod store;
@@ -28,6 +29,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::cookie::Cookie;
+use axum::extract::State;
 use chrono::{DateTime, Utc};
 use std::sync::{Arc, Mutex};
 
@@ -47,7 +49,14 @@ pub struct AdminSession {
     pub session_id: i64,
     /// Last passkey or recovery-code check on this session (see `session::require_recent_verification`).
     pub last_verified_at: DateTime<Utc>,
+    /// Read fresh from the database on every request, so a role change applies at once.
+    pub roles: roles::Roles,
 }
+
+/// The session `require_role` already looked up, so the extractor does not look it up (and
+/// touch it) a second time.
+#[derive(Clone)]
+struct LoadedSession(Option<AdminSession>);
 
 /// Where the extractor leaves a refreshed cookie for `reissue_session_cookie` to attach, since
 /// an extractor cannot touch the response itself.
@@ -55,6 +64,9 @@ pub struct AdminSession {
 struct CookieSlot(Arc<Mutex<Option<Cookie<'static>>>>);
 
 async fn load_session(parts: &Parts, st: &AppState) -> Result<Option<AdminSession>, Response> {
+    if let Some(LoadedSession(s)) = parts.extensions.get::<LoadedSession>() {
+        return Ok(s.clone());
+    }
     let Some(token) = session::token_from_headers(&parts.headers) else {
         return Ok(None);
     };
@@ -82,6 +94,7 @@ async fn load_session(parts: &Parts, st: &AppState) -> Result<Option<AdminSessio
         display_name: a.display_name,
         session_id: a.session_id,
         last_verified_at,
+        roles: a.roles,
     }))
 }
 
@@ -119,5 +132,46 @@ pub async fn reissue_session_cookie(mut req: Request, next: Next) -> Response {
             resp.headers_mut().append(header::SET_COOKIE, v);
         }
     }
+    resp
+}
+
+/// Middleware for the admin routes, inside `reissue_session_cookie`: refuses a signed-in admin
+/// whose roles lack what the path needs ([`roles::required_perm`]) with a 403 page, before any
+/// handler runs, and makes the viewer's roles visible to the page shell so it hides what they
+/// cannot use. Signed-out requests pass through: each handler's extractor sends them to sign in.
+/// Every /admin path is covered, and one `required_perm` does not know is superuser-only.
+pub async fn require_role(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let session = match load_session(&parts, &st).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let viewer = session.as_ref().map(|s| s.roles).unwrap_or_default();
+    let refused = match (&session, roles::required_perm(parts.uri.path())) {
+        (Some(s), Some(perm)) if !s.roles.can(perm) => {
+            tracing::warn!("admin {} refused {} {} (roles: {:?})", s.email, parts.method, parts.uri.path(), s.roles.as_db_str());
+            true
+        }
+        _ => false,
+    };
+    parts.extensions.insert(LoadedSession(session));
+    crate::admin::with_viewer(viewer, async move {
+        if refused {
+            return no_access_page();
+        }
+        next.run(Request::from_parts(parts, body)).await
+    })
+    .await
+}
+
+/// The 403 for a page the admin's roles do not include.
+pub(crate) fn no_access_page() -> Response {
+    let mut resp = crate::admin::private_page(
+        "No access",
+        "<h1>No access</h1><p class=\"alert\">You don't have access to this page. \
+         It needs a role you do not have; ask a superuser if you need it.</p>\
+         <p><a href=\"/admin\">Back to the overview</a></p>",
+    );
+    *resp.status_mut() = StatusCode::FORBIDDEN;
     resp
 }

@@ -9,6 +9,7 @@
 mod recovery;
 
 use super::sign_in::step_up_required_response;
+use super::roles::Roles;
 use super::{AdminSession, session, store};
 use crate::AppState;
 use crate::admin::{ADMIN_STYLE, foreign_origin, html_escape};
@@ -55,6 +56,8 @@ pub struct NewInvite<'a> {
     pub created_by: &'a str,
     /// The CLI is the break-glass path, so it re-enables a disabled admin instead of refusing.
     pub reenable_disabled: bool,
+    /// What the admin may do once they accept; at least one.
+    pub roles: Roles,
 }
 
 /// A freshly created invitation. `token` and `link` exist only here: the database keeps the
@@ -64,6 +67,7 @@ pub struct CreatedInvitation {
     pub id: i64,
     pub email: String,
     pub display_name: String,
+    pub roles: Roles,
     pub token: String,
     pub link: String,
     pub expires_at: DateTime<Utc>,
@@ -87,6 +91,8 @@ impl InviteError {
         }
     }
 }
+
+const NO_ROLE: &str = "Choose at least one role.";
 
 const MAX_DISPLAY_NAME_CHARS: usize = 80;
 
@@ -120,13 +126,16 @@ pub fn create_invite(conn: &mut Connection, req: NewInvite<'_>) -> rusqlite::Res
         Ok(n) => n,
         Err(m) => return Ok(Err(InviteError::Invalid(m))),
     };
+    if req.roles.is_empty() {
+        return Ok(Err(InviteError::Invalid(NO_ROLE.into())));
+    }
     let existing = store::find_user_by_email(conn, &email)?;
     let disabled = existing.as_ref().filter(|u| u.is_disabled());
     if disabled.is_some() && !req.reenable_disabled {
         return Ok(Err(InviteError::DisabledAdmin));
     }
     let token = store::new_token();
-    let id = store::create_invitation(conn, &store::hash_token(&token), &email, &display_name, req.created_by, req.now, req.ttl)?;
+    let id = store::create_invitation(conn, &store::hash_token(&token), &email, &display_name, req.created_by, req.now, req.ttl, req.roles)?;
     let mut reenabled = false;
     if let Some(u) = disabled {
         reenabled = store::enable_user(conn, u.id)?;
@@ -137,6 +146,7 @@ pub fn create_invite(conn: &mut Connection, req: NewInvite<'_>) -> rusqlite::Res
         token,
         email,
         display_name,
+        roles: req.roles,
         expires_at: req.now + req.ttl,
         reenabled,
     }))
@@ -151,10 +161,11 @@ pub fn invite_admin_cli(
     now: DateTime<Utc>,
     email: &str,
     name: Option<&str>,
+    roles: Roles,
 ) -> Result<CreatedInvitation> {
     let made = create_invite(
         conn,
-        NewInvite { base_url, ttl, now, email, display_name: name, created_by: "cli", reenable_disabled: true },
+        NewInvite { base_url, ttl, now, email, display_name: name, created_by: "cli", reenable_disabled: true, roles },
     )?;
     let created = made.map_err(|e| anyhow::anyhow!("{}", e.message()))?;
     tracing::info!(
@@ -163,6 +174,22 @@ pub fn invite_admin_cli(
         if created.reenabled { " (admin re-enabled)" } else { "" }
     );
     Ok(created)
+}
+
+/// The `set-roles` command: gives an existing admin exactly `roles` (the bootstrap path for
+/// admins who predate roles). Errors for an unknown email or an empty set.
+pub fn set_roles_cli(conn: &mut Connection, email: &str, roles: Roles) -> Result<store::AdminUser> {
+    if roles.is_empty() {
+        anyhow::bail!("Give at least one role (superuser, treasurer, shop_manager).");
+    }
+    let email = email.trim().to_lowercase();
+    let Some(mut user) = store::find_user_by_email(conn, &email)? else {
+        anyhow::bail!("No admin has the email {email}. Use invite-admin to invite them.");
+    };
+    store::set_roles(conn, user.id, roles)?;
+    user.roles = roles;
+    tracing::info!("admin roles for {email} set by cli to {}", roles.as_db_str());
+    Ok(user)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -241,17 +268,11 @@ fn invalid_invitation_page() -> Response {
 // Web: create and revoke (step-up required; the /admin/users forms post here)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct InviteForm {
-    email: String,
-    display_name: String,
-}
-
 async fn create_invite_handler(
     State(st): State<AppState>,
     session: AdminSession,
     headers: HeaderMap,
-    Form(form): Form<InviteForm>,
+    Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     if foreign_origin(&st, &headers) {
         return refused_page();
@@ -260,6 +281,8 @@ async fn create_invite_handler(
     if !session::require_recent_verification(&session, now) {
         return step_up_required_response();
     }
+    let field = |k: &str| form.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let (email, display_name, roles) = (field("email"), field("display_name"), Roles::from_form(&form));
     let (base_url, ttl, by) = (st.base_url.clone(), st.invite_ttl, session.email.clone());
     let made = st
         .db
@@ -270,10 +293,11 @@ async fn create_invite_handler(
                     base_url: &base_url,
                     ttl,
                     now,
-                    email: &form.email,
-                    display_name: Some(&form.display_name),
+                    email: &email,
+                    display_name: Some(&display_name),
                     created_by: &by,
                     reenable_disabled: false,
+                    roles,
                 },
             )
         })
@@ -295,7 +319,12 @@ async fn create_invite_handler(
         }
         Ok(Ok(created)) => {
             // Who invited whom; never the token or link.
-            tracing::info!("admin invitation created by {} for {}", session.email, created.email);
+            tracing::info!(
+                "admin invitation created by {} for {} ({})",
+                session.email,
+                created.email,
+                created.roles.as_db_str()
+            );
             private_response(StatusCode::OK, document("Invitation link", &invitation_link_body(&created)))
         }
     }
@@ -305,6 +334,7 @@ async fn create_invite_handler(
 fn invitation_link_body(c: &CreatedInvitation) -> String {
     format!(
         "<h1>Invitation for {email}</h1>\
+         <p>Roles: <strong>{roles}</strong>.</p>\
          <p>Send this link to {name} ({email}). It works once and expires {expires}. \
          It is shown only on this page, so copy it now; if you lose it, create a new invitation.</p>\
          <p><input id=\"link\" readonly size=\"60\" value=\"{link}\"> \
@@ -317,6 +347,7 @@ fn invitation_link_body(c: &CreatedInvitation) -> String {
          else{{document.execCommand('copy');done();}}}});</script>",
         email = html_escape(&c.email),
         name = html_escape(&c.display_name),
+        roles = html_escape(&c.roles.describe()),
         expires = html_escape(&c.expires_at.format("%Y-%m-%d %H:%M UTC").to_string()),
         link = html_escape(&c.link),
     )
@@ -543,6 +574,8 @@ async fn invite_finish(
                     }
                     None => store::create_user(&tx, webauthn_id, &inv.email, &inv.display_name, now)?,
                 };
+                // The invitation decides what they may do, for a recovery invitation too.
+                store::set_roles(&tx, user_id, inv.roles)?;
                 store::add_passkey(&tx, user_id, &passkey.credential_id, &passkey.passkey_json, &nickname, now)?;
                 store::replace_recovery_codes_in(&tx, user_id, &hashes, now)?;
                 store::create_session(&tx, &session_hash, user_id, session::SignInMethod::Invitation.as_str(), &ua, now)?;
@@ -582,6 +615,7 @@ async fn invite_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::roles::{Role, Roles};
     use crate::db::Db;
 
     const BASE: &str = "https://fundraiser.test";
@@ -591,7 +625,7 @@ mod tests {
     }
 
     fn run(db: &Db, email: &str, name: Option<&str>) -> Result<CreatedInvitation> {
-        db.call_blocking(|c| Ok(invite_admin_cli(c, BASE, Duration::hours(72), now(), email, name)))?
+        db.call_blocking(|c| Ok(invite_admin_cli(c, BASE, Duration::hours(72), now(), email, name, Roles::from_slice(&[Role::Superuser]))))?
     }
 
     #[test]
@@ -640,6 +674,7 @@ mod tests {
                         display_name: Some("Gone"),
                         created_by: "x@example.org",
                         reenable_disabled: false,
+                        roles: Roles::from_slice(&[Role::Treasurer]),
                     },
                 )
             })
@@ -660,5 +695,33 @@ mod tests {
         let (h1, h2) = (store::hash_token(&first.token), store::hash_token(&second.token));
         assert!(db.call_blocking(|c| store::find_pending_invitation(c, &h1, now())).unwrap().is_none());
         assert!(db.call_blocking(|c| store::find_pending_invitation(c, &h2, now())).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_invitation_carries_its_roles_and_needs_at_least_one() {
+        let db = Db::open_in_memory().unwrap();
+        let c = db
+            .call_blocking(|c| Ok(invite_admin_cli(c, BASE, Duration::hours(1), now(), "t@example.org", None, Roles::from_slice(&[Role::Treasurer]))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.call_blocking(|conn| store::invitation_roles(conn, c.id)).unwrap(), Roles::from_slice(&[Role::Treasurer]));
+        let none = db.call_blocking(|c| Ok(invite_admin_cli(c, BASE, Duration::hours(1), now(), "n@example.org", None, Roles::default()))).unwrap();
+        assert!(none.unwrap_err().to_string().contains("at least one role"));
+    }
+
+    #[test]
+    fn set_roles_cli_gives_an_existing_admin_their_roles() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .call_blocking(|c| store::create_user(c, "00000000-0000-4000-8000-000000000009", "old@example.org", "Old", now()))
+            .unwrap();
+        // Admins who predate roles have none.
+        assert!(db.call_blocking(|c| store::user_roles(c, id)).unwrap().is_empty());
+        let sup = Roles::from_slice(&[Role::Superuser]);
+        let u = db.call_blocking(|c| Ok(set_roles_cli(c, " OLD@example.org ", sup))).unwrap().unwrap();
+        assert_eq!((u.id, u.roles), (id, sup));
+        assert_eq!(db.call_blocking(|c| store::user_roles(c, id)).unwrap(), sup);
+        assert!(db.call_blocking(|c| Ok(set_roles_cli(c, "nobody@example.org", sup))).unwrap().is_err());
+        assert!(db.call_blocking(|c| Ok(set_roles_cli(c, "old@example.org", Roles::default()))).unwrap().is_err());
     }
 }

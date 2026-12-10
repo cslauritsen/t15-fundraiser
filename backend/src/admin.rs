@@ -35,6 +35,7 @@
 //! Every page except sign-in requires a session and redirects to /admin without it. Pages with
 //! names or emails are sent with `Cache-Control: no-store`.
 
+use crate::auth::roles::{Perm, Roles};
 use crate::auth::{self, AdminSession};
 use crate::{AppState, admin_households, db, export, name_match, trooptrack, tt_sync_job, tt_token};
 use axum::{
@@ -116,6 +117,19 @@ pub(crate) struct NavFlags {
 
 tokio::task_local! {
     static NAV: NavFlags;
+    static VIEWER: Roles;
+}
+
+/// Runs `f` with `roles` as the signed-in admin's roles, for `admin_nav` and `viewer_can`
+/// (set by `auth::require_role` for every admin request).
+pub(crate) async fn with_viewer<F: std::future::Future>(roles: Roles, f: F) -> F::Output {
+    VIEWER.scope(roles, f).await
+}
+
+/// Whether the admin viewing this page may use `p`. Outside a request (unit tests rendering a
+/// page directly) everything is shown; the server-side check does not depend on this.
+pub(crate) fn viewer_can(p: Perm) -> bool {
+    VIEWER.try_with(|r| r.can(p)).unwrap_or(true)
 }
 
 /// Middleware for the admin routes: makes the configured features visible to `admin_shell`
@@ -137,27 +151,46 @@ fn admin_nav() -> String {
     let f = NAV.try_with(|f| *f).unwrap_or(NavFlags { trooptrack: true, annual_fee: true });
     let mut h = String::from("<nav class=\"side\" aria-label=\"Admin\"><details class=\"menu\" open><summary>Menu</summary>\
                   <div class=\"items\"><a class=\"home\" href=\"/admin\">Overview</a>");
-    h += "<h2>Shop</h2><a href=\"/admin/catalog\">Catalog items</a><a href=\"/admin/settings\">Shop settings</a>";
-    h += "<h2>Reports</h2><a href=\"/admin/orders\">Greenery orders</a>";
-    if f.annual_fee {
-        h += "<a href=\"/admin/annual-fees\">Annual fees</a>";
+    let (catalog, settings, orders, finance) =
+        (viewer_can(Perm::Catalog), viewer_can(Perm::Settings), viewer_can(Perm::Orders), viewer_can(Perm::Finance));
+    if catalog || settings {
+        h += "<h2>Shop</h2>";
+        if catalog {
+            h += "<a href=\"/admin/catalog\">Catalog items</a>";
+        }
+        if settings {
+            h += "<a href=\"/admin/settings\">Settings</a>";
+        }
     }
-    h += "<h2>Invoicing</h2>";
-    if f.annual_fee {
-        h += "<a href=\"/admin/invoices\">Campout invoices</a><a href=\"/admin/scout-matching\">Scout matching</a>";
+    if orders || (finance && f.annual_fee) {
+        h += "<h2>Reports</h2>";
+        if orders {
+            h += "<a href=\"/admin/orders\">Greenery orders</a>";
+        }
+        if finance && f.annual_fee {
+            h += "<a href=\"/admin/annual-fees\">Annual fees</a>";
+        }
     }
-    h += "<a href=\"/admin/qbo-export\">QuickBooks export</a>";
-    if f.trooptrack {
-        h += "<a href=\"/admin/households\">Households &amp; customers</a>";
+    if finance {
+        h += "<h2>Invoicing</h2>";
+        if f.annual_fee {
+            h += "<a href=\"/admin/invoices\">Campout invoices</a><a href=\"/admin/scout-matching\">Scout matching</a>";
+        }
+        h += "<a href=\"/admin/qbo-export\">QuickBooks export</a>";
+        if f.trooptrack {
+            h += "<a href=\"/admin/households\">Households &amp; customers</a>";
+        }
+        h += "<a href=\"/admin/qbo-customers\">QuickBooks customers</a>\
+              <a href=\"/admin/qbo-products\">QuickBooks products</a>";
+        if f.trooptrack {
+            h += "<h2>TroopTrack</h2><a href=\"/admin/trooptrack\">Sync</a><a href=\"/admin/members\">Members</a>";
+        }
     }
-    h += "<a href=\"/admin/qbo-customers\">QuickBooks customers</a>\
-          <a href=\"/admin/qbo-products\">QuickBooks products</a>";
-    if f.trooptrack {
-        h += "<h2>TroopTrack</h2><a href=\"/admin/trooptrack\">Sync</a><a href=\"/admin/members\">Members</a>";
+    h += "<h2>Security</h2><a href=\"/admin/account\">Passkeys &amp; sessions</a>";
+    if viewer_can(Perm::Security) {
+        h += "<a href=\"/admin/users\">Admins</a>";
     }
-    h += "<h2>Security</h2><a href=\"/admin/account\">Passkeys &amp; sessions</a>\
-          <a href=\"/admin/users\">Admins</a>\
-          <form method=\"post\" action=\"/admin/logout\"><button type=\"submit\" class=\"btn-subtle\">Log out</button></form></div></details></nav>\
+    h += "<form method=\"post\" action=\"/admin/logout\"><button type=\"submit\" class=\"btn-subtle\">Log out</button></form></div></details></nav>\
           <script id=\"nav-collapse\">(function(){var d=document.querySelector('nav.side details'),m=matchMedia('(max-width:700px)');\
 function f(){d.open=!m.matches}f();m.addEventListener('change',f)})();</script>\
           <script src=\"/admin/nav.js\" defer></script>";
@@ -204,26 +237,44 @@ pub(crate) fn plain_page(title: &str, body: &str) -> Response {
 }
 
 async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -> Response {
-    if let Some(AdminSession { email, display_name, .. }) = session {
+    if let Some(AdminSession { email, display_name, roles, .. }) = session {
         let now = (st.now)();
         let catalog = st.catalog();
-        let setup = if catalog.is_configured() {
+        let who = format!(
+            "<p>Signed in as {} ({}). Roles: {}.</p>",
+            html_escape(&email),
+            html_escape(&display_name),
+            html_escape(&roles.describe())
+        );
+        if roles.is_empty() {
+            return private_page(
+                "Admin",
+                &format!(
+                    "<h1>Overview</h1>{who}<p class=\"alert\">You have no role yet, so there is nothing here for you \
+                     except your own <a href=\"/admin/account\">passkeys and sessions</a>. Ask a superuser to give you a role.</p>"
+                ),
+            );
+        }
+        let setup = if catalog.is_configured() || !roles.can(Perm::Catalog) {
             String::new()
         } else {
             "<p class=\"alert\">The shop is closed: no catalog yet. Fill in the <a href=\"/admin/settings\">shop settings</a>, \
              then add items on the <a href=\"/admin/catalog\">catalog</a> page.</p>"
                 .to_string()
         };
-        let greenery = match st.db.call(|c| db::list_orders_for_export(c)).await {
-            Ok(rows) => greenery_summary_html(&rows, &catalog.closes_at, now > catalog.closes_at),
-            Err(e) => {
-                tracing::error!("admin: loading greenery summary failed: {e:#}");
-                "<h2>Greenery sale</h2><p class=\"alert\">Could not load the greenery sale summary.</p>".into()
+        let greenery = if !roles.can(Perm::Orders) {
+            String::new()
+        } else {
+            match st.db.call(|c| db::list_orders_for_export(c)).await {
+                Ok(rows) => greenery_summary_html(&rows, &catalog.closes_at, now > catalog.closes_at),
+                Err(e) => {
+                    tracing::error!("admin: loading greenery summary failed: {e:#}");
+                    "<h2>Greenery sale</h2><p class=\"alert\">Could not load the greenery sale summary.</p>".into()
+                }
             }
         };
         let fees = match &catalog.annual_fee {
-            None => String::new(),
-            Some(cfg) => {
+            Some(cfg) if roles.can(Perm::Finance) => {
                 let year = cfg.scouting_year.clone();
                 match st.db.call(move |c| db::annual_fee_summary(c, &year)).await {
                     Ok(summary) => fee_admin_section(cfg, &summary, cfg.is_open(now)),
@@ -233,15 +284,9 @@ async fn admin_page(State(st): State<AppState>, session: Option<AdminSession>) -
                     }
                 }
             }
+            _ => String::new(),
         };
-        return private_page(
-            "Admin",
-            &format!(
-                "<h1>Overview</h1><p>Signed in as {} ({}).</p>{setup}{greenery}{fees}",
-                html_escape(&email),
-                html_escape(&display_name),
-            ),
-        );
+        return private_page("Admin", &format!("<h1>Overview</h1>{who}{setup}{greenery}{fees}"));
     }
 
     auth::sign_in::sign_in_page()

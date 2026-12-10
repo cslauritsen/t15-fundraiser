@@ -13,10 +13,12 @@ use t15_fundraiser::{
     router,
     stripe::StripeClient,
 };
+use t15_fundraiser::auth::roles::{Role, Roles};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "usage: t15-fundraiser [serve | export | export-annual-fees [--year Y] | check-catalog |
-                       invite-admin <email> [--name \"Display Name\"]]
+                       invite-admin <email> [--name \"Display Name\"] [--role R]... |
+                       set-roles <email> <role>...]
 
   serve               run the web server (default)
   export              print paid and needs_review orders as CSV to stdout
@@ -27,7 +29,15 @@ const USAGE: &str = "usage: t15-fundraiser [serve | export | export-annual-fees 
   invite-admin        create an admin invitation and print its single-use link (needs only
                       BASE_URL, DATABASE_PATH, INVITE_TTL_HOURS). Use it for the first admin and
                       when everyone is locked out; it re-enables a disabled admin. --name sets
-                      the display name (default: the part of the email before the @)";
+                      the display name (default: the part of the email before the @); --role
+                      chooses the roles (default: superuser), repeat it or give a comma list
+  set-roles           replace an existing admin's roles, e.g. set-roles pat@example.org treasurer
+                      shop_manager (needs only DATABASE_PATH). Admins who predate roles have none
+                      until a superuser or this command gives them some
+
+  Roles: superuser (everything, including admins and invitations), treasurer (annual fees,
+  invoicing, QuickBooks, TroopTrack, the fee and QuickBooks settings, order reports),
+  shop_manager (catalog, shop settings, order reports)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -47,31 +57,68 @@ async fn main() -> Result<()> {
         Some("export-annual-fees") => export_annual_fees(std::env::args().skip(2).collect()).await,
         Some("check-catalog") => check_catalog(),
         Some("invite-admin") => invite_admin(std::env::args().skip(2).collect()).await,
+        Some("set-roles") => set_roles(std::env::args().skip(2).collect()).await,
         Some(_) => bail!("{USAGE}"),
     }
 }
 
-/// `invite-admin <email> [--name N | --name=N]`; the order of the two is free.
-fn parse_invite_admin_args(args: &[String]) -> Result<(String, Option<String>)> {
-    let (mut email, mut name) = (None, None);
+/// `set-roles <email> <role>...`.
+fn parse_set_roles_args(args: &[String]) -> Result<(String, Roles)> {
+    let [email, roles @ ..] = args else { bail!("missing <email>\n{USAGE}") };
+    if email.starts_with("--") || roles.is_empty() {
+        bail!("{USAGE}");
+    }
+    Ok((email.clone(), parse_role_list(roles)?))
+}
+
+/// Role names, each possibly a comma list; an unknown name is an error, not ignored.
+fn parse_role_list(values: &[String]) -> Result<Roles> {
+    let mut found = Vec::new();
+    for name in values.iter().flat_map(|v| v.split(',')).filter(|n| !n.trim().is_empty()) {
+        found.push(Role::parse(name).with_context(|| format!("unknown role {name:?} (superuser, treasurer, shop_manager)"))?);
+    }
+    if found.is_empty() {
+        bail!("give at least one role (superuser, treasurer, shop_manager)");
+    }
+    Ok(Roles::from_slice(&found))
+}
+
+async fn set_roles(args: Vec<String>) -> Result<()> {
+    let (email, roles) = parse_set_roles_args(&args)?;
+    let db = Db::open(&Config::database_path_from_env())?;
+    let user = db.call(move |c| Ok(auth::invite::set_roles_cli(c, &email, roles))).await??;
+    println!("{} ({}) now has: {}.", user.display_name, user.email, user.roles.describe());
+    Ok(())
+}
+
+/// `invite-admin <email> [--name N | --name=N] [--role R | --role=R]...`; the order is free.
+fn parse_invite_admin_args(args: &[String]) -> Result<(String, Option<String>, Roles)> {
+    let (mut email, mut name, mut roles) = (None, None, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--name" {
             name = Some(it.next().with_context(|| format!("--name needs a value\n{USAGE}"))?.clone());
         } else if let Some(v) = a.strip_prefix("--name=") {
             name = Some(v.to_string());
+        } else if a == "--role" {
+            roles.push(it.next().with_context(|| format!("--role needs a value\n{USAGE}"))?.clone());
+        } else if let Some(v) = a.strip_prefix("--role=") {
+            roles.push(v.to_string());
         } else if a.starts_with("--") || email.is_some() {
             bail!("{USAGE}");
         } else {
             email = Some(a.clone());
         }
     }
-    Ok((email.with_context(|| format!("missing <email>\n{USAGE}"))?, name))
+    let email = email.with_context(|| format!("missing <email>\n{USAGE}"))?;
+    // The CLI is how the first admin is made, so by default it makes a superuser.
+    let roles = if roles.is_empty() { Roles::from_slice(&[Role::Superuser]) } else { parse_role_list(&roles)? };
+    Ok((email, name, roles))
 }
 
 /// Opens the database directly like `export`, so it works without the Stripe settings.
 async fn invite_admin(args: Vec<String>) -> Result<()> {
-    let (email, name) = parse_invite_admin_args(&args)?;
+    let (email, name, roles) = parse_invite_admin_args(&args)?;
     let base_url = std::env::var("BASE_URL").ok().filter(|v| !v.is_empty()).context("missing required environment variable BASE_URL")?;
     let base_url = base_url.trim_end_matches('/').to_string();
     // The link is useless if passkeys cannot work on this origin, so say so now.
@@ -79,11 +126,11 @@ async fn invite_admin(args: Vec<String>) -> Result<()> {
     let ttl = chrono::Duration::hours(i64::from(config::invite_ttl_hours_from_env()?));
     let db = Db::open(&Config::database_path_from_env())?;
     let now = chrono::Utc::now();
-    let created = db.call(move |c| Ok(auth::invite::invite_admin_cli(c, &base_url, ttl, now, &email, name.as_deref()))).await??;
+    let created = db.call(move |c| Ok(auth::invite::invite_admin_cli(c, &base_url, ttl, now, &email, name.as_deref(), roles))).await??;
     if created.reenabled {
         println!("{} was disabled; they are enabled again.", created.email);
     }
-    println!("Invitation for {} ({}).", created.display_name, created.email);
+    println!("Invitation for {} ({}) as {}.", created.display_name, created.email, created.roles.describe());
     println!("Open this link to create a passkey (single use, expires {}):", created.expires_at.to_rfc3339());
     println!("{}", created.link);
     Ok(())
@@ -220,15 +267,37 @@ async fn serve() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_invite_admin_args;
+    use super::{parse_invite_admin_args, parse_set_roles_args};
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
+    fn invite_admin_defaults_to_superuser_and_takes_roles() {
+        use t15_fundraiser::auth::roles::{Role::*, Roles};
+        assert_eq!(parse_invite_admin_args(&args(&["a@x.org"])).unwrap().2, Roles::from_slice(&[Superuser]));
+        let r = parse_invite_admin_args(&args(&["a@x.org", "--role", "treasurer", "--role=shop_manager"])).unwrap().2;
+        assert_eq!(r, Roles::from_slice(&[Treasurer, ShopManager]));
+        assert_eq!(parse_invite_admin_args(&args(&["--role", "treasurer,shop_manager", "a@x.org"])).unwrap().2, r);
+        assert!(parse_invite_admin_args(&args(&["a@x.org", "--role", "root"])).is_err());
+        assert!(parse_invite_admin_args(&args(&["a@x.org", "--role"])).is_err());
+    }
+
+    #[test]
+    fn set_roles_args() {
+        use t15_fundraiser::auth::roles::{Role::*, Roles};
+        assert_eq!(parse_set_roles_args(&args(&["a@x.org", "superuser"])).unwrap(), ("a@x.org".into(), Roles::from_slice(&[Superuser])));
+        assert_eq!(parse_set_roles_args(&args(&["a@x.org", "treasurer", "shop_manager"])).unwrap().1, Roles::from_slice(&[Treasurer, ShopManager]));
+        for bad in [&[][..], &["a@x.org"], &["a@x.org", "root"]] {
+            assert!(parse_set_roles_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn invite_admin_args() {
-        assert_eq!(parse_invite_admin_args(&args(&["a@x.org"])).unwrap(), ("a@x.org".into(), None));
+        assert_eq!(parse_invite_admin_args(&args(&["a@x.org"])).unwrap().0, "a@x.org");
+        assert_eq!(parse_invite_admin_args(&args(&["a@x.org"])).unwrap().1, None);
         assert_eq!(parse_invite_admin_args(&args(&["a@x.org", "--name", "Al B"])).unwrap().1.as_deref(), Some("Al B"));
         assert_eq!(parse_invite_admin_args(&args(&["--name=Al", "a@x.org"])).unwrap().0, "a@x.org");
         for bad in [&[][..], &["--name"], &["a@x.org", "b@x.org"], &["a@x.org", "--bogus"]] {
